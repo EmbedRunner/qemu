@@ -337,7 +337,7 @@ static void imx_eth_update(IMXFECState *s)
      * qemu supports IOMUX.
      */
     if (s->regs[ENET_EIR] & s->regs[ENET_EIMR] &
-        (ENET_INT_MAC | ENET_INT_TS_TIMER)) {
+        (ENET_INT_TS_TIMER | (s->strict_irq_routing ? 0 : ENET_INT_MAC))) {
         qemu_set_irq(s->irq[1], 1);
     } else {
         qemu_set_irq(s->irq[1], 0);
@@ -1224,6 +1224,7 @@ static void imx_eth_realize(DeviceState *dev, Error **errp)
 static const Property imx_eth_properties[] = {
     DEFINE_NIC_PROPERTIES(IMXFECState, conf),
     DEFINE_PROP_UINT32("tx-ring-num", IMXFECState, tx_ring_num, 1),
+    DEFINE_PROP_BOOL("strict-irq-routing", IMXFECState, strict_irq_routing, false),
     DEFINE_PROP_UINT32("phy-num", IMXFECState, phy_num, 0),
     DEFINE_PROP_BOOL("phy-connected", IMXFECState, phy_connected, true),
     DEFINE_PROP_LINK("phy-consumer", IMXFECState, phy_consumer, TYPE_IMX_FEC,

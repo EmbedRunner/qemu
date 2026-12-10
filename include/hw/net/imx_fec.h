@@ -270,6 +270,7 @@ struct IMXFECState {
     IRQState mii_irq;
     uint32_t phy_num;
     bool phy_connected;
+    bool strict_irq_routing;
     struct IMXFECState *phy_consumer;
 
     bool is_fec;
