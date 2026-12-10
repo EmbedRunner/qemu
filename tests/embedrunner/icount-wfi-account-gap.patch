@@ -1,0 +1,62 @@
+--- a/accel/tcg/tcg-accel-ops-rr.c
++++ b/accel/tcg/tcg-accel-ops-rr.c
+@@ -37,6 +37,7 @@
+ #include "tcg-accel-ops.h"
+ #include "tcg-accel-ops-rr.h"
+ #include "tcg-accel-ops-icount.h"
++extern int dgl_diag_warp_held;
+ 
+ /* Kick all RR vCPUs */
+ void rr_kick_vcpu_thread(CPUState *unused)
+@@ -284,6 +285,17 @@
+                     icount_prepare_for_run(cpu, cpu_budget);
+                 }
+                 r = tcg_cpu_exec(cpu);
++                /* Test-only widening of WFI's unpublished instruction window. */
++                if (getenv("DGL_TEST_WFI_ACCOUNT_GAP") && cpu->halted) {
++                    static unsigned attempts;
++                    int64_t pending = cpu->icount_budget -
++                        (cpu->neg.icount_decr.u16.low + cpu->icount_extra);
++                    if (attempts < 128 && !qatomic_read(&dgl_diag_warp_held) && pending > 0) {
++                        attempts++;
++                        fprintf(stderr, "DGL_WFI_GAP pending=%" PRId64 "\n", pending);
++                        g_usleep(20000);
++                    }
++                }
+                 if (icount_enabled()) {
+                     icount_process_data(cpu);
+                 }
+--- a/accel/tcg/icount-common.c
++++ b/accel/tcg/icount-common.c
+@@ -45,6 +45,7 @@
+  * is TCG-specific, and does not need to be built for other accels.
+  */
+ static bool icount_sleep = true;
++int dgl_diag_warp_held;
+ /* Arbitrarily pick 1MIPS as the minimum allowable speed.  */
+ #define MAX_ICOUNT_SHIFT 10
+ 
+@@ -351,6 +352,23 @@
+          * QEMU_CLOCK_VIRTUAL.
+          */
+         if (!icount_sleep) {
++            if (getenv("DGL_TEST_WFI_ACCOUNT_GAP")) {
++                CPUState *cpu;
++                CPU_FOREACH(cpu) {
++                    int64_t pending = qatomic_read(&cpu->icount_budget) -
++                        (qatomic_read(&cpu->neg.icount_decr.u16.low) +
++                         qatomic_read(&cpu->icount_extra));
++                    if (!qatomic_read(&dgl_diag_warp_held) && cpu->halted && pending > 0) {
++                        int64_t before = icount_get();
++                        qatomic_set(&dgl_diag_warp_held, true);
++                        g_usleep(40000);
++                        fprintf(stderr, "DGL_WARP_GAP pending=%" PRId64
++                                " before=%" PRId64 " after=%" PRId64
++                                " stale_delta=%" PRId64 "\n",
++                                pending, before, icount_get(), deadline);
++                    }
++                }
++            }
+             /*
+              * We never let VCPUs sleep in no sleep icount mode.
+              * If there is a pending QEMU_CLOCK_VIRTUAL timer we just advance
