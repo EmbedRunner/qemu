@@ -26,6 +26,14 @@
 #include "flexcan_regs.h"
 #include "qemu/timer.h"
 
+#define DGL_FLT_MASK (3u << 4)
+#define DGL_PASSIVE (1u << 4)
+#define DGL_BUS_OFF (2u << 4)
+#define DGL_ERROR_BITS (0x3fu << 10)
+#define DGL_IRQ_BITS (FLEXCAN_ESR_TWRN_INT | FLEXCAN_ESR_RWRN_INT | 7)
+/* Frame-level scheduling bound, not a CAN bit/arbitration timing model. */
+#define DGL_RETRY_NS 1000000
+
 /*
  * Indicates MB w/ received frame has not been serviced yet
  * This is an emulator-only flag in position of unused (reserved) bit
@@ -315,7 +323,7 @@ static FlexcanRegsMessageBuffer *flexcan_get_first_message_buffer(
 static inline FlexcanRegsMessageBuffer *flexcan_get_last_enabled_mailbox(
                                  FlexcanState *s)
 {
-    return s->regs.mbs + flexcan_enabled_mailbox_count(s);
+    return s->regs.mbs + flexcan_enabled_mailbox_count(s) - 1;
 }
 
 /* ========== Free-running Timer ========== */
@@ -460,22 +468,16 @@ static void flexcan_irq_update(FlexcanState *s)
     mb_irqs[0] = s->regs.iflag1 & s->regs.imask1;
     mb_irqs[1] = s->regs.iflag2 & s->regs.imask2;
 
-    /**
-     * these interrupts aren't currently used and they can never be raised
-     *
-     * bool irq_wake_up = (s->regs.mcr & FLEXCAN_MCR_WAK_MSK) &&
-     *                    (s->regs.ecr & FLEXCAN_ESR_WAK_INT);
-     * bool irq_bus_off = (s->regs.ctrl & FLEXCAN_CTRL_BOFF_MSK) &&
-     *                    (s->regs.ecr & FLEXCAN_ESR_BOFF_INT);
-     * bool irq_error = (s->regs.ctrl & FLEXCAN_CTRL_ERR_MSK) &&
-     *                  (s->regs.ecr & FLEXCAN_ESR_ERR_INT);
-     * bool irq_tx_warn = (s->regs.ctrl & FLEXCAN_CTRL_TWRN_MSK) &&
-     *                    (s->regs.ecr & FLEXCAN_ESR_TWRN_INT);
-     * bool irq_rx_warn = (s->regs.ctrl & FLEXCAN_CTRL_RWRN_MSK) &&
-     *                    (s->regs.ecr & FLEXCAN_ESR_RWRN_INT);
-     */
-
-    irq_pending = (mb_irqs[0] || mb_irqs[1]) ? 1 : 0;
+    irq_pending = mb_irqs[0] || mb_irqs[1] ||
+        ((s->regs.ctrl & FLEXCAN_CTRL_BOFF_MSK) &&
+         (s->regs.esr & FLEXCAN_ESR_BOFF_INT)) ||
+        ((s->regs.ctrl & FLEXCAN_CTRL_ERR_MSK) &&
+         (s->regs.esr & FLEXCAN_ESR_ERR_INT)) ||
+        ((s->regs.mcr & FLEXCAN_MCR_WRN_EN) &&
+         (((s->regs.ctrl & FLEXCAN_CTRL_TWRN_MSK) &&
+           (s->regs.esr & FLEXCAN_ESR_TWRN_INT)) ||
+          ((s->regs.ctrl & FLEXCAN_CTRL_RWRN_MSK) &&
+           (s->regs.esr & FLEXCAN_ESR_RWRN_INT))));
     trace_flexcan_irq_update(DEVICE(s)->canonical_path, mb_irqs[0], mb_irqs[1],
                              irq_pending);
 
@@ -522,6 +524,10 @@ static void flexcan_reset_local_state(FlexcanState *s)
     s->locked_mbidx = FLEXCAN_NO_MB_LOCKED;
     s->smb_target_mbidx = FLEXCAN_SMB_EMPTY;
     s->timer_start = FLEXCAN_TIMER_STOPPED;
+    if (s->regs.ctrl & FLEXCAN_CTRL_LOM) { s->regs.esr |= DGL_PASSIVE; }
+    timer_del(s->retry_timer);
+    timer_del(s->recovery_timer);
+    s->bus_off_since = 0;
 
     trace_flexcan_reset(DEVICE(s)->canonical_path);
 }
@@ -550,9 +556,16 @@ static void flexcan_reset_hold(Object *obj, ResetType type)
 static void flexcan_update_esr(FlexcanState *s)
 {
     bool is_running = (s->regs.mcr & FLEXCAN_MCR_NOT_RDY) == 0;
-    /* potentially, there could be other influences on ESR[SYNCH] */
+    /* Listen-only always reports passive without changing either counter. */
+    if (!(s->regs.esr & DGL_BUS_OFF)) {
+        bool passive = (s->regs.ctrl & FLEXCAN_CTRL_LOM) ||
+                       (s->regs.ecr & 255) >= 128 ||
+                       ((s->regs.ecr >> 8) & 255) >= 128;
+        s->regs.esr = (s->regs.esr & ~DGL_FLT_MASK) |
+                      (passive ? DGL_PASSIVE : 0);
+    }
 
-    if (is_running && s->canbus) {
+    if (is_running && s->canbus && !(s->regs.esr & DGL_BUS_OFF)) {
         s->regs.esr |= FLEXCAN_ESR_SYNCH | FLEXCAN_ESR_IDLE;
     } else {
         s->regs.esr &= ~(FLEXCAN_ESR_SYNCH | FLEXCAN_ESR_IDLE);
@@ -566,6 +579,8 @@ static void flexcan_update_esr(FlexcanState *s)
  *
  * This function expects the new MCR value to be already written in s->regs.mcr.
  */
+static void flexcan_schedule(FlexcanState *s);
+
 static void flexcan_set_mcr(FlexcanState *s, const uint32_t pv)
 {
     uint32_t cv = s->regs.mcr;
@@ -638,6 +653,7 @@ static void flexcan_set_mcr(FlexcanState *s, const uint32_t pv)
 
     s->regs.mcr = cv;
     flexcan_update_esr(s);
+    flexcan_schedule(s);
     trace_flexcan_set_mcr(
         DEVICE(s)->canonical_path,
         cv & FLEXCAN_MCR_LPM_ACK ? "DISABLED" : "ENABLED",
@@ -647,6 +663,73 @@ static void flexcan_set_mcr(FlexcanState *s, const uint32_t pv)
         cv & FLEXCAN_MCR_NOT_RDY ? "NOT_RDY" : "RDY",
         s->regs.esr & FLEXCAN_ESR_SYNCH ? "SYNC" : "NOSYNC"
     );
+}
+
+/* Bounded fault confinement, IMX6DQRM Rev.4 sections 26.8.7-8.
+ * ACK absence saturates at error-passive. Explicit bit0 faults can cause bus-off.
+ * Bus-off recovery approximates an otherwise idle bus, never bit arbitration.
+ */
+static void flexcan_error_state(FlexcanState *s, unsigned tx, unsigned rx)
+{
+    uint32_t old = s->regs.esr;
+    uint32_t state = tx > 255 ? DGL_BUS_OFF :
+                     (tx >= 128 || rx >= 128 ? DGL_PASSIVE : 0);
+    s->regs.esr &= ~(DGL_FLT_MASK | FLEXCAN_ESR_TX_WRN | FLEXCAN_ESR_RX_WRN);
+    s->regs.esr |= state;
+    if (tx > 255) {
+        tx = 0;
+        s->bus_off_since = flexcan_get_time();
+        s->regs.esr |= FLEXCAN_ESR_BOFF_INT;
+    } else {
+        if (tx >= 96) { s->regs.esr |= FLEXCAN_ESR_TX_WRN; }
+        if (rx >= 96) { s->regs.esr |= FLEXCAN_ESR_RX_WRN; }
+        if (s->regs.mcr & FLEXCAN_MCR_WRN_EN) {
+            if (!(old & FLEXCAN_ESR_TX_WRN) && tx >= 96) {
+                s->regs.esr |= FLEXCAN_ESR_TWRN_INT;
+            }
+            if (!(old & FLEXCAN_ESR_RX_WRN) && rx >= 96) {
+                s->regs.esr |= FLEXCAN_ESR_RWRN_INT;
+            }
+        }
+    }
+    s->regs.ecr = (rx << 8) | tx;
+    flexcan_update_esr(s);
+}
+
+static void flexcan_schedule(FlexcanState *s)
+{
+    if (s->regs.mcr & FLEXCAN_MCR_NOT_RDY ||
+        s->regs.ctrl & FLEXCAN_CTRL_LOM) {
+        timer_del(s->retry_timer);
+        timer_del(s->recovery_timer);
+        return;
+    }
+    if (s->regs.esr & DGL_BUS_OFF) {
+        timer_del(s->retry_timer);
+        if (!(s->regs.ctrl & FLEXCAN_CTRL_BOFF_REC) &&
+            !timer_pending(s->recovery_timer)) {
+            unsigned rate = flexcan_get_bitrate(s);
+            if (rate) {
+                int64_t full = DIV_ROUND_UP(1408LL * NANOSECONDS_PER_SECOND, rate);
+                int64_t elapsed = flexcan_get_time() - s->bus_off_since;
+                int64_t delay = elapsed < full ? full - elapsed :
+                    DIV_ROUND_UP(11LL * NANOSECONDS_PER_SECOND, rate);
+                timer_mod(s->recovery_timer, flexcan_get_time() + delay);
+            }
+        }
+        return;
+    }
+    for (int i = flexcan_get_first_message_buffer(s) - s->regs.mbs;
+         i < flexcan_enabled_mailbox_count(s); i++) {
+        if ((s->regs.mbs[i].can_ctrl & FLEXCAN_MB_CODE_MASK) ==
+            FLEXCAN_MB_CODE_TX_DATA) {
+            if (!timer_pending(s->retry_timer)) {
+                timer_mod(s->retry_timer, flexcan_get_time() + DGL_RETRY_NS);
+            }
+            return;
+        }
+    }
+    timer_del(s->retry_timer);
 }
 
 /* ========== TX ========== */
@@ -660,7 +743,8 @@ static void flexcan_transmit(FlexcanState *s, int mbidx)
     uint32_t timestamp = flexcan_get_timestamp(s, true);
 
     if ((s->regs.ctrl & FLEXCAN_CTRL_LOM) ||
-        (s->regs.mcr & FLEXCAN_MCR_NOT_RDY)) {
+        (s->regs.mcr & FLEXCAN_MCR_NOT_RDY) ||
+        (s->regs.esr & DGL_BUS_OFF)) {
         /* no transmiting in listen-only, freeze or low-power mode */
         return;
     }
@@ -681,18 +765,34 @@ static void flexcan_transmit(FlexcanState *s, int mbidx)
         stl_be_p(&frame_data[i], mb->data[i]);
     }
 
-    if (!(s->regs.mcr & FLEXCAN_MCR_SRX_DIS)) {
-        /* self-reception */
-        flexcan_mb_rx(s, &frame);
-    }
     if (!(s->regs.ctrl & FLEXCAN_CTRL_LPB)) {
-        /* send to bus if not in loopback mode */
-        if (s->canbus) {
-            can_bus_client_send(&s->bus_client, &frame, 1);
-        } else {
-            /* todo: raise error (no ack) */
+        bool ack = false;
+        if (!s->fault_mode && s->canbus) {
+            ack = can_bus_client_send(&s->bus_client, &frame, 1) > 0;
+        }
+        if (!ack) {
+            uint32_t old_ecr = s->regs.ecr;
+            unsigned tx = s->regs.ecr & 255, rx = (s->regs.ecr >> 8) & 255;
+            bool bit_error = s->fault_mode == 2;
+            s->regs.esr |= FLEXCAN_ESR_ERR_INT |
+                (bit_error ? FLEXCAN_ESR_BIT0_ERR : FLEXCAN_ESR_ACK_ERR);
+            if (bit_error || tx < 128) { tx += 8; }
+            flexcan_error_state(s, tx, rx);
+            if (old_ecr != s->regs.ecr) {
+            fprintf(stderr, "DGL_FLEXCAN ns=%" PRId64 " path=%s fault=%s ecr=%u state=%u ctrl=%08x mcr=%08x\n",
+                    flexcan_get_time(), DEVICE(s)->canonical_path,
+                    bit_error ? "bit0" : "ack", s->regs.ecr,
+                    (s->regs.esr & DGL_FLT_MASK) >> 4, s->regs.ctrl, s->regs.mcr);
+            }
+            flexcan_schedule(s);
+            return;
         }
     }
+    if (!(s->regs.mcr & FLEXCAN_MCR_SRX_DIS)) {
+        flexcan_mb_rx(s, &frame);
+    }
+    unsigned tx = s->regs.ecr & 255;
+    flexcan_error_state(s, tx ? tx - 1 : 0, (s->regs.ecr >> 8) & 255);
 
     mb->can_ctrl &= ~(FLEXCAN_MB_CODE_MASK | FLEXCAN_MB_CNT_TIMESTAMP_MASK);
     mb->can_ctrl |= FLEXCAN_MB_CODE_TX_INACTIVE |
@@ -702,6 +802,29 @@ static void flexcan_transmit(FlexcanState *s, int mbidx)
     s->regs.crcr = FLEXCAN_CRCR_TXCRC(0) | FLEXCAN_CRCR_MBCRC(mbidx);
 
     flexcan_irq_iflag_set(s, mbidx);
+}
+
+static void flexcan_retry(void *opaque)
+{
+    FlexcanState *s = opaque;
+    for (int i = flexcan_get_first_message_buffer(s) - s->regs.mbs;
+         i < flexcan_enabled_mailbox_count(s); i++) {
+        if ((s->regs.mbs[i].can_ctrl & FLEXCAN_MB_CODE_MASK) ==
+            FLEXCAN_MB_CODE_TX_DATA) {
+            flexcan_transmit(s, i);
+            break; /* one frame attempt per scheduling tick */
+        }
+    }
+    flexcan_schedule(s);
+    flexcan_irq_update(s);
+}
+
+static void flexcan_recover(void *opaque)
+{
+    FlexcanState *s = opaque;
+    flexcan_error_state(s, 0, 0);
+    flexcan_schedule(s);
+    flexcan_irq_update(s);
 }
 
 static void flexcan_mb_write(FlexcanState *s, int mbid)
@@ -878,7 +1001,9 @@ static void flexcan_mb_unlock(FlexcanState *s)
 static bool flexcan_can_receive(CanBusClientState *client)
 {
     FlexcanState *s = container_of(client, FlexcanState, bus_client);
-    return !(s->regs.mcr & FLEXCAN_MCR_NOT_RDY);
+    return !(s->regs.mcr & FLEXCAN_MCR_NOT_RDY) &&
+           !(s->regs.esr & DGL_BUS_OFF) &&
+           !(s->regs.ctrl & FLEXCAN_CTRL_LPB);
 }
 
 /* --------- RX FIFO ---------- */
@@ -1155,7 +1280,8 @@ static ssize_t flexcan_receive(CanBusClientState *client,
     }
 
     flexcan_irq_update(s);
-    return 1;
+    /* A listen-only receiver samples traffic but never supplies an ACK. */
+    return (s->regs.ctrl & FLEXCAN_CTRL_LOM) ? 0 : 1;
 }
 
 /* ========== I/O handling ========== */
@@ -1190,6 +1316,10 @@ static void flexcan_mem_write(void *opaque, hwaddr addr, uint64_t val,
             write_mask &= freeze_mask_ctrl1;
         }
         s->regs.ctrl = (val & write_mask) | (old_value & ~write_mask);
+        flexcan_update_esr(s);
+        break;
+    case offsetof(FlexcanRegs, esr):
+        s->regs.esr &= ~(val & DGL_IRQ_BITS);
         break;
     case offsetof(FlexcanRegs, iflag1):
         s->regs.iflag1 &= ~val;
@@ -1201,9 +1331,14 @@ static void flexcan_mem_write(void *opaque, hwaddr addr, uint64_t val,
     case offsetof(FlexcanRegs, iflag2):
         s->regs.iflag2 &= ~val;
         break;
-    case offsetof(FlexcanRegs, ctrl2):
-        QEMU_FALLTHROUGH;
     case offsetof(FlexcanRegs, ecr):
+        if (s->regs.mcr & FLEXCAN_MCR_FRZ_ACK) {
+            uint32_t irqs = s->regs.esr & DGL_IRQ_BITS;
+            flexcan_error_state(s, val & 255, (val >> 8) & 255);
+            s->regs.esr = (s->regs.esr & ~DGL_IRQ_BITS) | irqs;
+        }
+        break;
+    case offsetof(FlexcanRegs, ctrl2):
         QEMU_FALLTHROUGH;
     case offsetof(FlexcanRegs, rxmgmask):
         QEMU_FALLTHROUGH;
@@ -1245,6 +1380,7 @@ static void flexcan_mem_write(void *opaque, hwaddr addr, uint64_t val,
         break;
     }
 
+    flexcan_schedule(s);
     flexcan_irq_update(s);
 }
 
@@ -1270,6 +1406,9 @@ static uint64_t flexcan_mem_read(void *opqaue, hwaddr addr, unsigned size)
         rv = flexcan_get_timestamp(s, false);
     }
 
+    if (addr == offsetof(FlexcanRegs, esr)) {
+        s->regs.esr &= ~DGL_ERROR_BITS;
+    }
     flexcan_trace_mem_op(s, addr, rv, size, false);
     return rv;
 }
@@ -1348,6 +1487,43 @@ static int flexcan_connect_to_bus(FlexcanState *s, CanBusState *bus)
     return 0;
 }
 
+static char *flexcan_fault_get(Object *obj, Error **errp)
+{
+    static const char *names[] = { "none", "ack", "bit0" };
+    return g_strdup(names[CAN_FLEXCAN(obj)->fault_mode]);
+}
+static void flexcan_fault_set(Object *obj, const char *value, Error **errp)
+{
+    FlexcanState *s = CAN_FLEXCAN(obj);
+    if (!strcmp(value, "none")) { s->fault_mode = 0; }
+    else if (!strcmp(value, "ack")) { s->fault_mode = 1; }
+    else if (!strcmp(value, "bit0")) { s->fault_mode = 2; }
+    else { error_setg(errp, "fault must be none, ack or bit0"); }
+}
+static void flexcan_init(Object *obj)
+{
+    FlexcanState *s = CAN_FLEXCAN(obj);
+    s->retry_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, flexcan_retry, s);
+    s->recovery_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, flexcan_recover, s);
+    object_property_add_str(obj, "tx-fault", flexcan_fault_get, flexcan_fault_set);
+}
+static void flexcan_finalize(Object *obj)
+{
+    FlexcanState *s = CAN_FLEXCAN(obj);
+    timer_free(s->retry_timer);
+    timer_free(s->recovery_timer);
+}
+static int flexcan_post_load(void *opaque, int version)
+{
+    FlexcanState *s = opaque;
+    if (s->fault_mode > 2 || s->locked_mbidx < -1 ||
+        s->locked_mbidx >= FLEXCAN_MAILBOX_COUNT || s->smb_target_mbidx < -1 ||
+        s->smb_target_mbidx >= FLEXCAN_MAILBOX_COUNT) { return -EINVAL; }
+    if (version < 2) { s->timer_freq = flexcan_get_bitrate(s); }
+    flexcan_irq_update(s);
+    return 0;
+}
+
 static void flexcan2_init(Object *obj)
 {
     FlexcanState *s = CAN_FLEXCAN(obj);
@@ -1392,13 +1568,20 @@ static void flexcan_realize(DeviceState *dev, Error **errp)
 
 static const VMStateDescription vmstate_can = {
     .name = TYPE_CAN_FLEXCAN,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
+    .post_load = flexcan_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_INT64(timer_start, FlexcanState),
         VMSTATE_UINT32_ARRAY(regs_raw, FlexcanState, sizeof(FlexcanRegs) / 4),
         VMSTATE_INT32(locked_mbidx, FlexcanState),
         VMSTATE_INT32(smb_target_mbidx, FlexcanState),
+        VMSTATE_UINT32_V(timer_freq, FlexcanState, 2),
+        VMSTATE_UINT64_V(last_rx_timer_cycles, FlexcanState, 2),
+        VMSTATE_INT64_V(bus_off_since, FlexcanState, 2),
+        VMSTATE_UINT8_V(fault_mode, FlexcanState, 2),
+        VMSTATE_TIMER_PTR_V(retry_timer, FlexcanState, 2),
+        VMSTATE_TIMER_PTR_V(recovery_timer, FlexcanState, 2),
         VMSTATE_END_OF_LIST(),
     },
 };
@@ -1442,6 +1625,8 @@ static const TypeInfo flexcan_types[] = {
         .parent        = TYPE_SYS_BUS_DEVICE,
         .instance_size = sizeof(FlexcanState),
         .class_init    = flexcan_class_init,
+        .instance_init = flexcan_init,
+        .instance_finalize = flexcan_finalize,
         .abstract      = true,
     },
     {

@@ -120,6 +120,9 @@ typedef struct FlexcanState {
     int32_t             locked_mbidx;
     int32_t             smb_target_mbidx;
     uint32_t            timer_freq;
+    QEMUTimer          *retry_timer, *recovery_timer;
+    uint8_t             fault_mode;
+    int64_t             bus_off_since;
 } FlexcanState;
 
 #define TYPE_CAN_FLEXCAN "flexcan"
