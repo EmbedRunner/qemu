@@ -1,0 +1,183 @@
+/*
+ * EmbedRunner node snapshots (DGL-22): the bridge's own state in QEMU's
+ * migration stream.
+ *
+ * A whole-system snapshot saves every node with QEMU's migration ("migrate"
+ * to a file over QMP, while the node is paused) and restores it into a fresh
+ * engine started with -incoming. QEMU migrates the CPUs and devices; guest RAM
+ * lives in the core's shared object (memory-backend-dgl-shm, marked as a named
+ * file so x-ignore-shared skips it) and is saved by the core. What only the
+ * bridge knows is registered here as one vmstate section, "dgl-node":
+ *
+ *   - time grants (lockstep, DGL-20): whether the last reply carried a grant,
+ *     whether a grant is still to be asked for, and the grant timer;
+ *   - the reset-release timer (boot.start_ns), so a restored node does not
+ *     release its CPU a second time;
+ *   - the last level of every QEMU output that fans out through the bridge,
+ *     so a device re-asserting an unchanged level after a restore sends no
+ *     SignalOut (which the original run would not have sent either);
+ *   - bytes received over UART crossings that the device has not taken yet.
+ *
+ * Timers the core armed (ScheduleTimer) are not saved here: the core keeps
+ * their deadlines and re-arms them on the restored engine before it resumes,
+ * so a ScheduleTimer still on its way at the snapshot is not lost.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include "qapi/error.h"
+#include "qemu/timer.h"
+#include "migration/vmstate.h"
+#include "migration/qemu-file-types.h"
+#include "dgl-node.h"
+
+/* Format of the "bridge" field; bump on any change. */
+#define DGL_SNAPSHOT_VERSION 2
+
+/* Longest output key accepted on load ("path#gpio#line"). */
+#define DGL_SNAPSHOT_MAX_KEY 4096
+
+static void dgl_put_timer(QEMUFile *f, QEMUTimer *t)
+{
+    qemu_put_byte(f, t != NULL);
+    qemu_put_sbe64(f, t ? timer_expire_time_ns(t) : -1);
+}
+
+static bool dgl_get_timer(QEMUFile *f, QEMUTimer *t, const char *what, Error **errp)
+{
+    bool present = qemu_get_byte(f);
+    int64_t at = qemu_get_sbe64(f);
+
+    if (present != (t != NULL)) {
+        error_setg(errp, "dgl-node: the snapshot %s the %s timer, this node %s",
+                   present ? "has" : "has no", what, t ? "has one" : "has none");
+        return false;
+    }
+    if (!t) {
+        return true;
+    }
+    if (at >= 0) {
+        timer_mod(t, at);
+    } else {
+        timer_del(t);
+    }
+    return true;
+}
+
+static gint dgl_cmp_str(gconstpointer a, gconstpointer b, gpointer unused)
+{
+    return strcmp(a, b);
+}
+
+static bool dgl_state_save(QEMUFile *f, void *pv, size_t size, const VMStateField *field,
+                           JSONWriter *vmdesc, Error **errp)
+{
+    DglNodeMachineState *s = pv;
+    /* Sorted, so the order does not depend on the hash table. */
+    GList *keys = g_list_sort_with_data(g_hash_table_get_keys(s->outputs),
+                                        dgl_cmp_str, NULL);
+
+    qemu_put_be32(f, DGL_SNAPSHOT_VERSION);
+    qemu_put_byte(f, s->granted);
+    qemu_put_byte(f, s->grant_pending);
+    qemu_put_byte(f, s->run_held);
+    dgl_put_timer(f, s->grant_timer);
+    dgl_put_timer(f, s->start_timer);
+
+    qemu_put_be32(f, g_list_length(keys));
+    for (GList *l = keys; l; l = l->next) {
+        const char *key = l->data;
+        DglOutput *o = g_hash_table_lookup(s->outputs, key);
+
+        qemu_put_be32(f, strlen(key));
+        qemu_put_buffer(f, (const uint8_t *)key, strlen(key));
+        qemu_put_be32(f, (uint32_t)o->level);
+    }
+    g_list_free(keys);
+
+    dgl_uart_save(s, f);
+    return true;
+}
+
+static bool dgl_state_load(QEMUFile *f, void *pv, size_t size, const VMStateField *field,
+                           Error **errp)
+{
+    DglNodeMachineState *s = pv;
+    uint32_t version = qemu_get_be32(f);
+    uint32_t n;
+
+    if (version < 1 || version > DGL_SNAPSHOT_VERSION) {
+        error_setg(errp, "dgl-node: snapshot bridge state version %u, this QEMU reads up to %d",
+                   version, DGL_SNAPSHOT_VERSION);
+        return false;
+    }
+    s->granted = qemu_get_byte(f);
+    s->grant_pending = qemu_get_byte(f);
+    s->run_held = version >= 2 && qemu_get_byte(f);
+    if (!dgl_get_timer(f, s->grant_timer, "time-grant", errp) ||
+        !dgl_get_timer(f, s->start_timer, "reset-release", errp)) {
+        return false;
+    }
+
+    n = qemu_get_be32(f);
+    if (n != g_hash_table_size(s->outputs)) {
+        error_setg(errp, "dgl-node: the snapshot has %u bridged outputs, this node %u",
+                   n, g_hash_table_size(s->outputs));
+        return false;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t len = qemu_get_be32(f);
+        g_autofree char *key = NULL;
+        DglOutput *o;
+
+        if (len > DGL_SNAPSHOT_MAX_KEY) {
+            error_setg(errp, "dgl-node: bad output key length %u", len);
+            return false;
+        }
+        key = g_malloc0(len + 1);
+        qemu_get_buffer(f, (uint8_t *)key, len);
+        o = g_hash_table_lookup(s->outputs, key);
+        if (!o) {
+            error_setg(errp, "dgl-node: the snapshot has output %s, this node does not", key);
+            return false;
+        }
+        o->level = (int32_t)qemu_get_be32(f);
+    }
+
+    if (!dgl_uart_load(s, f, errp)) {
+        return false;
+    }
+    if (qemu_file_get_error(f)) {
+        error_setg(errp, "dgl-node: cannot read the bridge state");
+        return false;
+    }
+    return true;
+}
+
+static const VMStateInfo dgl_state_info = {
+    .name = "dgl-bridge",
+    .load = dgl_state_load,
+    .save = dgl_state_save,
+};
+
+static const VMStateDescription dgl_vmstate = {
+    .name = "dgl-node",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        {
+            .name = "bridge",
+            .info = &dgl_state_info,
+            .size = sizeof(bool),
+            .flags = VMS_SINGLE,
+            .offset = 0,
+        },
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+void dgl_snapshot_init(DglNodeMachineState *s)
+{
+    vmstate_register_any(NULL, &dgl_vmstate, s);
+}

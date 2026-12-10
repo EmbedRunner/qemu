@@ -1,0 +1,732 @@
+/* Runtime, MMIO and event delivery. SPDX-License-Identifier: GPL-2.0-or-later */
+#include "qemu/osdep.h"
+#include "qapi/error.h"
+#include "qemu/error-report.h"
+#include "qemu/main-loop.h"
+#include "qemu/rcu.h"
+#include "system/tcg.h"
+#include "exec/tb-flush.h"
+#include "qemu/thread.h"
+#include "qemu/timer.h"
+#include "qemu/units.h"
+#include "migration/misc.h"
+#include "qom/object.h"
+#include "qom/qom-qobject.h"
+#include "qobject/qbool.h"
+#include "qobject/qdict.h"
+#include "qobject/qjson.h"
+#include "qobject/qlist.h"
+#include "qobject/qnum.h"
+#include "qobject/qstring.h"
+#include "chardev/char.h"
+#include "system/memory.h"
+#include "system/address-spaces.h"
+#include "hw/core/boards.h"
+#include "hw/core/cpu.h"
+#ifdef CONFIG_TCG
+#include "accel/tcg/cpu-loop.h"
+#include "exec/translation-block.h"
+#include "exec/target_page.h"
+#include "tcg/insn-start-words.h"
+#endif
+#include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-clock.h"
+#include "hw/core/irq.h"
+#include "hw/core/sysbus.h"
+#include "hw/arm/armv7m.h"
+#include "hw/arm/boot.h"
+#include "hw/arm/machines-qom.h"
+#include "system/runstate.h"
+#include "system/reset.h"
+#include "system/cpus.h"
+#include "system/system.h"
+#include "target/arm/arm-powerctl.h"
+#include "target/arm/cpu.h"
+#include "target/arm/multiprocessing.h"
+#include "dgl-node.h"
+
+
+#define DGL_EVENT_POLL_MS 100
+
+/* ---- MMIO proxy regions --------------------------------------------------- */
+
+static uint32_t dgl_current_cpu(void)
+{
+    return current_cpu ? current_cpu->cpu_index : 0;
+}
+
+static bool dgl_apply_event(DglNodeMachineState *s, const DglEvent *ev);
+
+/*
+ * DglApplyFn for frames that come with a reply (DGL-69). Called before the
+ * link call returns, with the BQL held (MMIO dispatch, timer callbacks and
+ * device IRQ updates all hold it).
+ */
+static void dgl_apply_sync(void *opaque, const DglEvent *ev)
+{
+    dgl_apply_event(opaque, ev);
+}
+
+/* The engine's virtual time as the core sees it (DGL-46). */
+static uint64_t dgl_now_ns(void)
+{
+    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+}
+
+/* Recover the instruction that issued an MMIO access from TCG's unwind data.
+ * Reading CPUClass::get_pc alone can give the start of the translation block. */
+static uint64_t dgl_access_pc(void)
+{
+#ifdef CONFIG_TCG
+    uint64_t data[INSN_START_WORDS];
+    CPUState *cpu = current_cpu;
+    if (cpu && qemu_in_vcpu_thread() && cpu->mem_io_pc &&
+        cpu_unwind_state_data(cpu, cpu->mem_io_pc, data)) {
+        if (tcg_cflags_has(cpu, CF_PCREL)) {
+            return (cpu->cc->get_pc(cpu) & TARGET_PAGE_MASK) | data[0];
+        }
+        return data[0];
+    }
+#endif
+    return UINT64_MAX;
+}
+
+static uint64_t dgl_proxy_read(void *opaque, hwaddr offset, unsigned size)
+{
+    DglProxyRegion *r = opaque;
+    uint64_t value = 0;
+
+    if (!r->s->link) {
+        return 0;
+    }
+    int rc = dgl_link_mmio(r->s->link, dgl_current_cpu(), r->id, offset, size, 0,
+                           dgl_now_ns(), dgl_access_pc(), &value, dgl_apply_sync, r->s);
+    if (rc != DGL_OK) {
+        /* A bus error or a lost core both read as zero; the core logs details. */
+        warn_report_once("dgl-node: MMIO read at 0x%" HWADDR_PRIx " failed (%d)",
+                         r->base + offset, rc);
+        return 0;
+    }
+    return value;
+}
+
+static void dgl_proxy_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
+{
+    DglProxyRegion *r = opaque;
+
+    if (!r->s->link) {
+        return;
+    }
+    int rc = dgl_link_mmio(r->s->link, dgl_current_cpu(), r->id, offset, size, 1,
+                           dgl_now_ns(), dgl_access_pc(), &value, dgl_apply_sync, r->s);
+    if (rc != DGL_OK) {
+        warn_report_once("dgl-node: MMIO write at 0x%" HWADDR_PRIx " failed (%d)",
+                         r->base + offset, rc);
+    }
+}
+
+const MemoryRegionOps dgl_proxy_ops = {
+    .read = dgl_proxy_read,
+    .write = dgl_proxy_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 4,
+};
+
+/* ---- QEMU outputs: fan-out to local inputs and SignalOut ------------------ */
+
+void dgl_output_handler(void *opaque, int n, int level)
+{
+    DglOutput *o = opaque;
+
+    /* Devices often re-assert an unchanged level; forward changes only. */
+    level = level != 0;
+    if (level == o->level) {
+        return;
+    }
+    o->level = level;
+    for (guint i = 0; i < o->sinks->len; i++) {
+        qemu_set_irq(g_array_index(o->sinks, qemu_irq, i), level);
+    }
+    if (!o->s->link) {
+        return;
+    }
+    for (guint i = 0; i < o->crossings->len; i++) {
+        uint32_t id = g_array_index(o->crossings, uint32_t, i);
+        int rc = dgl_link_signal_out(o->s->link, dgl_current_cpu(), id, level,
+                                     dgl_now_ns(), dgl_apply_sync, o->s);
+        if (rc != DGL_OK) {
+            warn_report_once("dgl-node: SignalOut for crossing %u failed (%d)", id, rc);
+        }
+    }
+}
+
+/* ---- Timers the core arms on the virtual clock ----------------------------- */
+
+/* One armed core timer; owned by s->timers (keyed by &token). */
+typedef struct DglTimer {
+    DglNodeMachineState *s;
+    uint64_t token;
+    QEMUTimer *timer;
+} DglTimer;
+
+void dgl_timer_free(gpointer p)
+{
+    DglTimer *t = p;
+
+    timer_free(t->timer);
+    g_free(t);
+}
+
+/*
+ * BQL held: main loop, or under -icount the vCPU thread at the deadline. With
+ * sync events this waits for the core and applies the frames the timer
+ * caused (e.g. an IRQ) before the guest executes another instruction; the
+ * slot of the current vCPU is free because MMIO also needs the BQL. The core
+ * never waits for this engine's event thread, so this cannot deadlock; async,
+ * it waits at most DGL_EVENT_SEND_TIMEOUT_MS for room in the ring (DGL-61).
+ */
+static void dgl_timer_cb(void *opaque)
+{
+    DglTimer *t = opaque;
+    DglNodeMachineState *s = t->s;
+    uint64_t token = t->token;
+    int rc = dgl_link_timer_fired(s->link, dgl_current_cpu(), token, dgl_now_ns(),
+                                  dgl_apply_sync, s);
+
+    if (rc != DGL_OK) {
+        warn_report_once("dgl-node: TimerFired for token %" PRIu64 " failed (%d)", token, rc);
+    }
+    /*
+     * Frees t and its QEMUTimer, which QEMU no longer touches after the
+     * callback. t is not used after the call above: the frames it applied
+     * carry fresh tokens, so they never re-arm or free this timer.
+     */
+    g_hash_table_remove(s->timers, &token);
+}
+
+/* (Re-)arms timer token for virtual time at_ns. Called with the BQL held. */
+static void dgl_schedule_timer(DglNodeMachineState *s, uint64_t token, uint64_t at_ns)
+{
+    DglTimer *t = g_hash_table_lookup(s->timers, &token);
+
+    if (!t) {
+        t = g_new0(DglTimer, 1);
+        t->s = s;
+        t->token = token;
+        t->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dgl_timer_cb, t);
+        g_hash_table_insert(s->timers, &t->token, t);
+    }
+    /* A deadline in the past fires on the next timer run. */
+    timer_mod(t->timer, MIN(at_ns, (uint64_t)INT64_MAX));
+}
+
+/* ---- Time grants (DGL-20) ------------------------------------------------- */
+
+/*
+ * The end of the grant (vCPU thread under -icount, BQL held): report it and
+ * wait for the core, which answers once every node got here. The reply's
+ * frames are applied before this returns (TimeGrant re-arms the timer).
+ */
+static void dgl_grant_cb(void *opaque)
+{
+    DglNodeMachineState *s = opaque;
+    uint64_t now = dgl_now_ns();
+    int rc;
+
+    if (!runstate_is_running()) {
+        /*
+         * The VM is stopping (a Pause at this boundary, held below): ask again
+         * once the vCPUs are restarted.
+         */
+        s->grant_pending = true;
+        return;
+    }
+    s->granted = false;
+    rc = dgl_link_quantum_done(s->link, dgl_current_cpu(), now, dgl_apply_sync, s);
+    if (rc != DGL_OK) {
+        /* The core is gone: run on without grants (the node ends soon anyway). */
+        warn_report_once("dgl-node: QuantumDone failed (%d)", rc);
+        return;
+    }
+    if (!s->granted) {
+        /*
+         * No grant: the reply paused the node at this boundary. Re-arming at
+         * the same time here would fire again at once (the timer list runs
+         * every expired timer), so ask again when the vCPUs are restarted.
+         */
+        s->grant_pending = true;
+    }
+}
+
+static void dgl_time_grant(DglNodeMachineState *s, uint64_t until_ns)
+{
+    if (!s->grant_timer) {
+        warn_report_once("dgl-node: TimeGrant without lockstep ignored");
+        return;
+    }
+    s->granted = true;
+    s->grant_pending = false;
+    timer_mod(s->grant_timer, MIN(until_ns, (uint64_t)INT64_MAX));
+}
+
+void dgl_run_input(void *opaque, int n, int level)
+{
+    DglNodeMachineState *s = opaque;
+    bool held = level == 0;
+
+    if (s->run_held == held) {
+        return;
+    }
+    s->run_held = held;
+    if (held) {
+        /* Finish processing the link reply before resetting the devices and CPUs. */
+        qemu_system_reset_request(SHUTDOWN_CAUSE_SUBSYSTEM_RESET);
+    } else if (!s->start_timer || !timer_pending(s->start_timer)) {
+        /* Wake the CPUs at this deadline, before icount can warp to another timer. */
+        dgl_start_cb(s);
+    }
+}
+
+void dgl_machine_reset(MachineState *machine, ResetType type)
+{
+    DglNodeMachineState *s = DGL_NODE_MACHINE(machine);
+    bool held = s->run_held || (s->start_timer && timer_pending(s->start_timer));
+
+    if (s->run_held || s->start_delayed) {
+        for (unsigned i = 0; i < s->num_armv7m; i++) {
+            CPU(s->armv7m[i].cpu)->start_powered_off = held;
+        }
+    }
+    qemu_devices_reset(type);
+}
+
+/* boot.start_ns reached: power the (M-profile) cores on if RUN is released. */
+void dgl_start_cb(void *opaque)
+{
+    DglNodeMachineState *s = opaque;
+
+    if (s->run_held) {
+        return;
+    }
+    for (unsigned i = 0; i < s->num_armv7m; i++) {
+        ARMCPU *cpu = s->armv7m[i].cpu;
+        int rc;
+
+        if (cpu->power_state != PSCI_OFF) {
+            continue;
+        }
+        CPU(cpu)->start_powered_off = false;
+        rc = arm_set_cpu_on_and_reset(arm_cpu_mp_affinity(cpu));
+
+        if (rc != QEMU_ARM_POWERCTL_RET_SUCCESS) {
+            warn_report("dgl-node: cannot release CPU %u from reset (%d)", i, rc);
+        }
+    }
+}
+
+/* ---- Run control (DGL-16) ------------------------------------------------- */
+
+/* What the core asked for last. */
+enum DglWantRun {
+    DGL_WANT_NONE = 0,    /* nothing yet: QEMU's own start-up decides */
+    DGL_WANT_PAUSED = 1,
+    DGL_WANT_RUNNING = 2,
+};
+
+/*
+ * Report a run state to the core (Paused / Resumed, BQL held) with the
+ * generation of the last Pause / Resume applied (v9; 0 before any, e.g. a
+ * debugger stop of a node started with -S), unless that was reported last.
+ * Sent again when only the generation changed: a request that finds the VM in
+ * the state it asks for is acknowledged too, so the core never waits for it.
+ */
+static void dgl_report_run_state(DglNodeMachineState *s, bool running)
+{
+    if (s->reported_running == running && s->reported_gen == s->run_gen) {
+        return;
+    }
+    s->reported_running = running;
+    s->reported_gen = s->run_gen;
+    int rc = dgl_link_run_state(s->link, running, s->run_gen, dgl_now_ns());
+    if (rc != DGL_OK) {
+        warn_report_once("dgl-node: run state report failed (%d)", rc);
+    }
+}
+
+/* Stopped in a state the core may have asked for (see dgl_run_state_bh). */
+static bool dgl_vm_stopped(void)
+{
+    return runstate_check(RUN_STATE_PAUSED) || runstate_check(RUN_STATE_DEBUG) ||
+           runstate_check(RUN_STATE_PRELAUNCH) || runstate_check(RUN_STATE_POSTMIGRATE);
+}
+
+/*
+ * Main loop, BQL held: bring the run state in line with the core's latest
+ * Pause / Resume. Idempotent, so the order in which requests were scheduled
+ * does not matter, only the last one. A request that finds the VM in the
+ * state it asks for is acknowledged with its generation at once.
+ */
+static void dgl_run_state_bh(void *opaque)
+{
+    DglNodeMachineState *s = opaque;
+
+    if (!phase_check(PHASE_MACHINE_READY)) {
+        return; /* dgl_machine_ready reschedules this */
+    }
+    int want = qatomic_read(&s->want_run);
+
+    if (want == DGL_WANT_PAUSED) {
+        if (runstate_is_running()) {
+            vm_stop(RUN_STATE_PAUSED);
+        } else if (dgl_vm_stopped()) {
+            dgl_report_run_state(s, false);
+        }
+    } else if (want == DGL_WANT_RUNNING) {
+        if (dgl_vm_stopped()) {
+            /*
+             * PRELAUNCH: started with -S (the core's start_paused); POSTMIGRATE:
+             * a snapshot was saved while paused (dgl-snapshot.c); DEBUG: a gdb
+             * stop the core resumes after the debugger detached (DGL-21).
+             */
+            /* The migration engine may have inactivated the writable
+             * backends on either side of a checkpoint. */
+            if (migration_block_activate(&error_fatal)) {
+                vm_start();
+            }
+        } else if (runstate_is_running()) {
+            dgl_report_run_state(s, true);
+        }
+    }
+}
+
+static void dgl_machine_ready(Notifier *n, void *data)
+{
+    DglNodeMachineState *s = container_of(n, DglNodeMachineState, machine_ready);
+
+    dgl_debug_install();
+    qemu_bh_schedule(s->run_state_bh);
+}
+
+/* Longest time a vCPU waits for the main loop to stop the VM (safety bound). */
+#define DGL_PAUSE_HOLD_MAX_US (5 * G_USEC_PER_SEC)
+
+/*
+ * Runs on the vCPU that applied a Pause, before it can go idle: keeps it busy
+ * until the main loop has set the run state to paused. An idle vCPU would let
+ * the main loop's icount warp (sleep=off) jump virtual time to the next timer
+ * deadline and fire that timer before the stop; with the run state no longer
+ * RUNNING the warp is off, so the node stops at the exact instruction and time
+ * on every run. pause_all_vcpus() then stops this vCPU as usual.
+ */
+static void dgl_hold_until_stopped(CPUState *cpu, run_on_cpu_data data)
+{
+    DglNodeMachineState *s = data.host_ptr;
+    int64_t deadline = g_get_monotonic_time() + DGL_PAUSE_HOLD_MAX_US;
+
+    if (s->grant_pending && runstate_is_running()) {
+        /*
+         * Paused at a time-grant boundary while the guest sleeps (WFI): a
+         * halted vCPU counts as idle even while it runs this item, and the
+         * warp would move virtual time on to the guest's next timer. A grant
+         * timer due now keeps the warp at zero (it fires, and is deferred,
+         * once the VM stopped; see dgl_grant_cb).
+         */
+        timer_mod(s->grant_timer, dgl_now_ns());
+    }
+
+    while (runstate_is_running() && g_get_monotonic_time() < deadline) {
+        bql_unlock();
+        g_usleep(50);
+        bql_lock();
+    }
+}
+
+/*
+ * Take the generation of a Pause / Resume (v9, BQL held); false for a request
+ * older than the last one applied, which is then ignored: a Pause that came
+ * with a reply can reach the engine after a newer async Resume.
+ */
+static bool dgl_take_generation(DglNodeMachineState *s, uint64_t generation)
+{
+    if (generation < s->run_gen) {
+        return false;
+    }
+    s->run_gen = generation;
+    return true;
+}
+
+/*
+ * Pause. In a vCPU thread (a Pause that came with an MMIO reply or a sync
+ * TimerFired / SignalOut) this requests the stop from the main loop (as
+ * vm_stop() does from a vCPU) and leaves the CPU loop at once: the vCPU does
+ * not execute another instruction (under -icount an I/O access ends its
+ * translation block). Elsewhere (event thread, main loop) a bottom half stops
+ * the VM, or acknowledges the request if it is stopped already.
+ */
+static void dgl_pause(DglNodeMachineState *s, uint64_t generation)
+{
+    if (!dgl_take_generation(s, generation)) {
+        return;
+    }
+    qatomic_set(&s->want_run, DGL_WANT_PAUSED);
+    if (qemu_in_vcpu_thread() && current_cpu) {
+        qemu_system_vmstop_request_prepare();
+        qemu_system_vmstop_request(RUN_STATE_PAUSED);
+        async_run_on_cpu(current_cpu, dgl_hold_until_stopped, RUN_ON_CPU_HOST_PTR(s));
+        cpu_exit(current_cpu);
+    } else {
+        qemu_bh_schedule(s->run_state_bh);
+    }
+}
+
+static void dgl_resume(DglNodeMachineState *s, uint64_t generation)
+{
+    if (!dgl_take_generation(s, generation)) {
+        return;
+    }
+    qatomic_set(&s->want_run, DGL_WANT_RUNNING);
+    qemu_bh_schedule(s->run_state_bh);
+}
+
+/*
+ * Report stops and restarts to the core (Paused / Resumed, BQL held), with the
+ * generation of the last Pause / Resume applied. A gdbstub stop (dgl-debug.c)
+ * or restart comes here too and reports that generation: the core matches it
+ * against its latest request.
+ */
+static void dgl_vm_state_change(void *opaque, bool running, RunState state)
+{
+    DglNodeMachineState *s = opaque;
+
+    if (running && s->grant_pending) {
+        /* Before the vCPUs restart: they stop at once at the same boundary. */
+        s->grant_pending = false;
+        timer_mod(s->grant_timer, dgl_now_ns());
+    }
+    if (!running && state != RUN_STATE_PAUSED && state != RUN_STATE_DEBUG) {
+        return; /* shutdown, migration, ...: not a debugger-visible pause */
+    }
+    if (!running && state == RUN_STATE_PAUSED &&
+        qatomic_read(&s->want_run) == DGL_WANT_RUNNING) {
+        /*
+         * A Resume overtook the stop it was meant to end: restart. The stop
+         * answers no current request, so it is not reported (it would carry
+         * the Resume's generation).
+         */
+        qemu_bh_schedule(s->run_state_bh);
+        return;
+    }
+    dgl_report_run_state(s, running);
+}
+
+/* ---- Async events from the core ------------------------------------------ */
+
+/*
+ * Apply one event. Called with the BQL held. Returns false on Shutdown.
+ */
+/* A stopped VM is a serial context for a conservative whole-TB flush.
+ * Validate the requested guest-physical range, including aliases, against this
+ * machine's shared RAM before acknowledging it. */
+static bool dgl_valid_invalidation(DglNodeMachineState *s, uint64_t addr, uint64_t len)
+{
+    if (!len || addr > UINT64_MAX - len || !tcg_enabled()) {
+        return false;
+    }
+    rcu_read_lock();
+    while (len) {
+        hwaddr translated, chunk = len;
+        MemoryRegion *mr = address_space_translate(&address_space_memory, addr,
+                                                   &translated, &chunk, false,
+                                                   MEMTXATTRS_UNSPECIFIED);
+        if (!chunk || !memory_region_is_ram(mr) || mr != MACHINE(s)->ram) {
+            rcu_read_unlock();
+            return false;
+        }
+        addr += chunk;
+        len -= chunk;
+    }
+    rcu_read_unlock();
+    return true;
+}
+
+/* Invalidate by QEMU RAM-block offset, not by guest physical address. Aliases
+ * translate to the same backing block. Call with BQL held after validation. */
+static void dgl_invalidate_live(uint64_t addr, uint64_t len)
+{
+#ifdef CONFIG_TCG
+    rcu_read_lock();
+    while (len) {
+        hwaddr translated, chunk = len;
+        MemoryRegion *mr = address_space_translate(&address_space_memory, addr,
+                                                   &translated, &chunk, false,
+                                                   MEMTXATTRS_UNSPECIFIED);
+        ram_addr_t start = memory_region_get_ram_addr(mr) + translated;
+        tb_invalidate_phys_range(NULL, start, start + chunk - 1);
+        addr += chunk;
+        len -= chunk;
+    }
+    rcu_read_unlock();
+#endif
+}
+
+static bool dgl_apply_event(DglNodeMachineState *s, const DglEvent *ev)
+{
+    qemu_irq irq;
+
+    if (s->coherency_failed && ev->kind != DGL_EV_SHUTDOWN) {
+        return false;
+    }
+    switch (ev->kind) {
+    case DGL_EV_SET_IRQ:
+        /* line is a crossing id (D-43), mapped through the crossing table. */
+        irq = g_hash_table_lookup(s->crossing_in, GUINT_TO_POINTER(ev->line));
+        if (!irq) {
+            warn_report("dgl-node: SetIrq for unknown crossing %u", ev->line);
+            break;
+        }
+        qemu_set_irq(irq, ev->level);
+        break;
+    case DGL_EV_PULSE_IRQ:
+        /*
+         * A model's pulse (DGL-63): both edges inside the caller's BQL
+         * section, so the vCPU never runs while the line is high and the
+         * NVIC latches exactly one pending interrupt.
+         */
+        irq = g_hash_table_lookup(s->crossing_in, GUINT_TO_POINTER(ev->line));
+        if (!irq) {
+            warn_report("dgl-node: PulseIrq for unknown crossing %u", ev->line);
+            break;
+        }
+        qemu_irq_pulse(irq);
+        break;
+    case DGL_EV_SCHEDULE_TIMER:
+        dgl_schedule_timer(s, ev->token, ev->time_ns);
+        break;
+    case DGL_EV_CANCEL_TIMER:
+        /* Unknown tokens have fired already; the core ignores that TimerFired. */
+        g_hash_table_remove(s->timers, &ev->token);
+        break;
+    case DGL_EV_PAUSE:
+        dgl_pause(s, ev->token); /* token: the request generation (v9) */
+        break;
+    case DGL_EV_RESUME:
+        dgl_resume(s, ev->token);
+        break;
+    case DGL_EV_UART_RX:
+        dgl_uart_rx(s, ev->line, ev->data, MIN(ev->len, (uint32_t)DGL_UART_RX_MAX));
+        break;
+    case DGL_EV_TIME_GRANT:
+        dgl_time_grant(s, ev->time_ns);
+        break;
+    case DGL_EV_INVALIDATE_RANGE: {
+        bool valid = dgl_valid_invalidation(s, ev->addr, ev->range_len);
+        if (ev->token != 0 && runstate_is_running()) {
+            valid = false; /* host writes require the stopped, acknowledged path */
+        }
+        if (valid) {
+#ifdef CONFIG_TCG
+            if (runstate_is_running()) {
+                dgl_invalidate_live(ev->addr, ev->range_len);
+            } else {
+                tb_flush__exclusive_or_serial();
+            }
+#endif
+        }
+        if (ev->token != 0 || !valid) {
+            if (dgl_link_invalidated(s->link, ev->token, valid ? 0 : 1) != DGL_OK) {
+                warn_report_once("dgl-node: failed to acknowledge code invalidation");
+            }
+        }
+        if (!valid && ev->token == 0) {
+            s->coherency_failed = true;
+            qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_QMP_QUIT);
+            return false;
+        }
+        break;
+    }
+    case DGL_EV_SHUTDOWN:
+        qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_QMP_QUIT);
+        return false;
+    default:
+        warn_report("dgl-node: unknown event kind %u", ev->kind);
+        break;
+    }
+    return true;
+}
+
+void dgl_node_apply(DglNodeMachineState *s, const DglEvent *ev)
+{
+    dgl_apply_event(s, ev);
+}
+
+static void *dgl_event_thread(void *opaque)
+{
+    DglNodeMachineState *s = opaque;
+    DglEvent ev;
+    bool running = true;
+
+    while (running && !qatomic_read(&s->stopping)) {
+        int rc = dgl_link_wait_event(s->link, &ev, DGL_EVENT_POLL_MS);
+        if (rc == 0) {
+            continue;
+        }
+        if (rc < 0) {
+            /*
+             * The core closed the link or its process is gone (the link's
+             * liveness check). Nothing else may notice: a paused VM
+             * makes no link calls, so without this request an engine whose
+             * core was killed would run forever. The request only sets a flag
+             * and wakes the main loop, so it needs no BQL.
+             */
+            if (!qatomic_read(&s->stopping)) {
+                error_report("dgl-node: link to the core closed; shutting down");
+                qemu_system_shutdown_request_with_code(SHUTDOWN_CAUSE_HOST_ERROR,
+                                                       EXIT_FAILURE);
+            }
+            break;
+        }
+        /*
+         * Apply everything already queued in one BQL section, so the guest
+         * sees a batch of line changes at once (DGL-59). A pulse is a single
+         * PulseIrq event (DGL-63): sent as SetIrq 1 then 0, the event thread
+         * could wake between the two frames, and the vCPU would take the IRQ
+         * while the line is still high and the NVIC re-pend it.
+         */
+        bql_lock();
+        running = dgl_apply_event(s, &ev);
+        while (running && dgl_link_wait_event(s->link, &ev, 0) == 1) {
+            running = dgl_apply_event(s, &ev);
+        }
+        bql_unlock();
+    }
+    return NULL;
+}
+
+void dgl_node_open_link(DglNodeMachineState *s)
+{
+    char err[256] = "";
+
+    s->link = dgl_link_open(s->link_name, s->node_name, err, sizeof(err));
+    if (!s->link) {
+        error_report("dgl-node: cannot open link '%s': %s", s->link_name, err);
+        exit(1);
+    }
+    s->reported_running = -1;
+    s->run_gen = 0;
+    s->reported_gen = 0;
+    s->run_state_bh = qemu_bh_new(dgl_run_state_bh, s);
+    s->vm_state = qemu_add_vm_change_state_handler(dgl_vm_state_change, s);
+    s->machine_ready.notify = dgl_machine_ready;
+    qemu_add_machine_init_done_notifier(&s->machine_ready);
+    if (dgl_link_lockstep(s->link)) {
+        /* The first boundary is virtual time 0: no instruction runs before a grant. */
+        s->grant_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dgl_grant_cb, s);
+        timer_mod(s->grant_timer, dgl_now_ns());
+    }
+    qemu_thread_create(&s->event_thread, "dgl-events", dgl_event_thread, s,
+                       QEMU_THREAD_DETACHED);
+}
+

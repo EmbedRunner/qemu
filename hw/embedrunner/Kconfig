@@ -1,0 +1,12 @@
+config DGL_NODE
+    bool
+    default y
+    depends on TCG && ARM
+    select ARM_V7M
+    # QEMU devices that library kinds map to (impl "qemu" type=...); dgl-node
+    # creates them by type name, so they must be compiled in.
+    select STM32F2XX_USART
+    # Cortex-A nodes (intc.gic-v2, uart.pl011); the CPUs come with the target.
+    select ARM_GIC
+    select PL011
+    select AHCI_SYSBUS

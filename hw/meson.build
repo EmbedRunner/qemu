@@ -22,6 +22,9 @@ subdir('sparc64')
 subdir('tricore')
 subdir('xtensa')
 
+# EmbedRunner bridge module (patch: qemu/patches/0001)
+subdir('embedrunner')
+
 subdir('9pfs')
 subdir('acpi')
 subdir('adc')

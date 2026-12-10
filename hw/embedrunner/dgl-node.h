@@ -1,0 +1,187 @@
+/*
+ * EmbedRunner node machine: state and helpers shared by dgl-node.c (common
+ * and M-profile code) and dgl-node-a.c (A-profile: CPUs, Linux boot).
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#ifndef HW_EMBEDRUNNER_DGL_NODE_H
+#define HW_EMBEDRUNNER_DGL_NODE_H
+
+#include "qemu/thread.h"
+#include "qobject/qdict.h"
+#include "qobject/qlist.h"
+#include "hw/core/boards.h"
+#include "hw/core/clock.h"
+#include "hw/arm/armv7m.h"
+#include "hw/arm/boot.h"
+#include "system/runstate.h"
+#include "qemu/timer.h"
+#include "dgl_link.h"
+
+#define TYPE_DGL_NODE_MACHINE MACHINE_TYPE_NAME("dgl-node")
+OBJECT_DECLARE_SIMPLE_TYPE(DglNodeMachineState, DGL_NODE_MACHINE)
+
+/* Most CPUs per node (a GICv2 serves at most 8). */
+#define DGL_MAX_CPUS 8
+
+/* One memory of the description (arena.memories[]). */
+typedef struct DglMemory {
+    uint64_t base;
+    uint64_t size;
+    bool read_only;
+} DglMemory;
+
+struct DglNodeMachineState {
+    MachineState parent;
+
+    /* Properties */
+    char *desc_path;
+    char *link_name;
+    uint64_t proxy_base;
+    uint64_t proxy_size;
+
+    /* Built from the description */
+    char *node_name;
+    ARMv7MState armv7m[DGL_MAX_CPUS]; /* M profile: one container per core */
+    MemoryRegion armv7m_view[DGL_MAX_CPUS]; /* cores 1..: aliases of system memory */
+    unsigned num_armv7m;          /* M profile: containers built */
+    Object *cpus[DGL_MAX_CPUS];   /* A profile: CPU objects, first boots */
+    unsigned num_cpus;
+    struct arm_boot_info binfo;   /* A profile: kept for reset handlers */
+    MemoryRegion private_arena;   /* only without a large enough machine->ram */
+    GHashTable *devices;          /* instance path -> DeviceState * */
+    GHashTable *memories;         /* memory path -> DglMemory * */
+    GHashTable *outputs;          /* "path#gpio#line" -> DglOutput * */
+    GHashTable *crossing_in;      /* crossing id -> qemu_irq (SetIrq target) */
+    GHashTable *timers;           /* core timer token (uint64_t *) -> DglTimer * */
+    GHashTable *uarts;            /* UART crossing id -> dgl-uart chardev (dgl-uart.c) */
+    Clock *sysclk;
+    Clock *refclk;
+
+    DglLink *link;
+    QemuThread event_thread;
+    bool stopping;
+    bool coherency_failed;        /* suppress later effects after invalidation failure */
+
+    /* Run control (protocol v4) */
+    QEMUBH *run_state_bh;         /* applies want_run in the main loop */
+    int want_run;                 /* DglWantRun: last Pause / Resume (atomic) */
+    int reported_running;         /* last state sent to the core, -1 none */
+    uint64_t run_gen;             /* generation of the last Pause / Resume applied (v9) */
+    uint64_t reported_gen;        /* generation sent with the last Paused / Resumed */
+    VMChangeStateEntry *vm_state;
+    Notifier machine_ready;       /* applies a Resume that came during init */
+
+    /* Time grants (protocol v5, lockstep) */
+    QEMUTimer *grant_timer;       /* QEMU_CLOCK_VIRTUAL, at the end of the grant */
+    bool granted;                 /* the last QuantumDone reply carried a grant */
+    bool grant_pending;           /* no grant yet: ask again when the vCPUs run */
+
+    /* Reset release (boot.start_ns, firmware nodes) */
+    QEMUTimer *start_timer;
+    uint64_t start_ns;
+    bool start_delayed;
+    bool run_held;                /* RUN pin asserted low */
+};
+
+/*
+ * One QEMU output line: a sysbus IRQ, an unnamed GPIO output of a non-sysbus
+ * device (a CPU's generic timer) or a line of a named GPIO output list. It
+ * drives local inputs (wires) and crossing ids reported to the core with
+ * SignalOut. Owned by s->outputs.
+ */
+typedef struct DglOutput {
+    DglNodeMachineState *s;
+    DeviceState *dev;
+    char *gpio;         /* named GPIO output list, NULL: unnamed / sysbus IRQ */
+    int line;
+    GArray *sinks;      /* qemu_irq */
+    GArray *crossings;  /* uint32_t crossing ids */
+    int level;          /* last level, -1 before the first change */
+} DglOutput;
+
+/* Shared construction/runtime interfaces; all remain inside the QEMU module. */
+typedef struct DglProxyRegion {
+    DglNodeMachineState *s;
+    MemoryRegion mr;
+    uint32_t id;
+    uint64_t base;
+} DglProxyRegion;
+extern const char *dgl_desc_name;
+extern const MemoryRegionOps dgl_proxy_ops;
+void dgl_output_handler(void *opaque, int n, int level);
+void dgl_timer_free(gpointer p);
+void dgl_start_cb(void *opaque);
+void dgl_run_input(void *opaque, int n, int level);
+void dgl_machine_reset(MachineState *machine, ResetType type);
+void dgl_node_init_tables(DglNodeMachineState *s);
+void dgl_node_open_link(DglNodeMachineState *s);
+void dgl_build(DglNodeMachineState *s, MachineState *machine, QDict *desc);
+void dgl_diagnostic_mmio_init(MachineState *machine);
+void dgl_imx6_build(DglNodeMachineState *s, MachineState *machine, QDict *desc, QDict *boot);
+
+/* ---- Node description helpers (dgl-node.c); errors exit QEMU ------------- */
+
+G_NORETURN G_GNUC_PRINTF(1, 2) void dgl_desc_fail(const char *fmt, ...);
+QObject *dgl_desc_get(QDict *d, const char *key, const char *what);
+QDict *dgl_desc_dict(QDict *d, const char *key, const char *what);
+QList *dgl_desc_list(QDict *d, const char *key, const char *what);
+const char *dgl_desc_str(QDict *d, const char *key, const char *what);
+/* The string d[key], or NULL if absent. */
+const char *dgl_desc_opt_str(QDict *d, const char *key, const char *what);
+uint64_t dgl_desc_u64(QDict *d, const char *key, const char *what);
+uint32_t dgl_desc_u32(QDict *d, const char *key, const char *what);
+bool dgl_desc_bool(QDict *d, const char *key, const char *what);
+QDict *dgl_desc_entry(const QListEntry *e, const char *what);
+
+/* Sets QOM properties from a description "properties" object. */
+void dgl_set_properties(Object *obj, QDict *props, const char *path);
+
+/* Applies one frame from the core (BQL held); see dgl_link.h DglApplyFn. */
+void dgl_node_apply(DglNodeMachineState *s, const DglEvent *ev);
+
+/* ---- UART crossings (dgl-uart.c) ------------------------------------------ */
+
+/* Creates the dgl-uart chardev id bridging UART crossing over the link. */
+/* Discard bridged receive bytes on an aggregate guest reset. */
+void dgl_uart_reset(DglNodeMachineState *s);
+void dgl_uart_create(DglNodeMachineState *s, const char *id, uint32_t crossing);
+
+/* Delivers bytes from the core to the UART of crossing (BQL held). */
+void dgl_uart_rx(DglNodeMachineState *s, uint32_t crossing, const uint8_t *data,
+                 uint32_t len);
+
+/* Snapshot of the UART crossings' receive queues (dgl-snapshot.c). */
+void dgl_uart_save(DglNodeMachineState *s, QEMUFile *f);
+bool dgl_uart_load(DglNodeMachineState *s, QEMUFile *f, Error **errp);
+
+/* ---- I2C crossings (dgl-i2c-bridge.c, DGL-105.4) -------------------------- */
+
+/*
+ * Attaches a dgl-i2c-bridge for slot to bus; crossing is any I2C crossing of the
+ * slot (the core finds the slot's bus of native targets by it).
+ */
+void dgl_i2c_bridge_attach(DglNodeMachineState *s, Object *parent, I2CBus *bus,
+                           const char *slot, uint32_t crossing);
+
+/* ---- Snapshots (dgl-snapshot.c, DGL-22) ----------------------------------- */
+
+/* Registers the bridge's state for QEMU's migration stream. */
+void dgl_snapshot_init(DglNodeMachineState *s);
+
+/* ---- GDB stops (dgl-debug.c) ---------------------------------------------- */
+
+/* Holds the vCPU at a gdbstub stop until the VM is stopped (machine ready). */
+void dgl_debug_install(void);
+
+/* ---- A profile (dgl-node-a.c) --------------------------------------------- */
+
+/* Creates, configures and realizes one CPU object of cpus[] (not armv7m). */
+void dgl_a_build_cpu(DglNodeMachineState *s, QDict *cpu);
+
+/* Linux boot (boot.kind "linux"): arm_load_kernel on the first CPU. */
+void dgl_a_boot_linux(DglNodeMachineState *s, MachineState *machine, QDict *boot,
+                      bool imx6q);
+
+#endif
