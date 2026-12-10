@@ -15,6 +15,9 @@
 /* Kick all RR vCPUs. */
 void rr_kick_vcpu_thread(CPUState *unused);
 
+/* Idle only after the RR thread has published its instruction count (BQL held). */
+bool rr_cpu_thread_is_idle(CPUState *unused);
+
 /* start the round robin vcpu thread */
 void rr_start_vcpu_thread(CPUState *cpu);
 

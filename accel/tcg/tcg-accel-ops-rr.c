@@ -63,6 +63,16 @@ void rr_kick_vcpu_thread(CPUState *unused)
 static QEMUTimer *rr_kick_vcpu_timer;
 static CPUState *rr_current_cpu;
 
+/* Protected by the BQL. One RR thread accounts for all vCPUs. */
+static bool rr_icount_inflight;
+
+bool rr_cpu_thread_is_idle(CPUState *unused)
+{
+    assert(bql_locked());
+    /* WFI sets halted before the final instructions are published by icount. */
+    return !rr_icount_inflight;
+}
+
 static inline int64_t rr_next_kick_time(void)
 {
     return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + TCG_KICK_PERIOD;
@@ -279,6 +289,9 @@ static void *rr_cpu_thread_fn(void *arg)
             if (cpu_can_run(cpu)) {
                 int r;
 
+                if (icount_enabled()) {
+                    rr_icount_inflight = true;
+                }
                 bql_unlock();
                 if (icount_enabled()) {
                     icount_prepare_for_run(cpu, cpu_budget);
@@ -289,13 +302,22 @@ static void *rr_cpu_thread_fn(void *arg)
                 }
                 bql_lock();
 
+                if (r == EXCP_ATOMIC) {
+                    bql_unlock();
+                    cpu_exec_step_atomic(cpu);
+                    bql_lock();
+                }
+                if (icount_enabled()) {
+                    rr_icount_inflight = false;
+                    if (all_cpu_threads_idle()) {
+                        /* Retry a warp refused before instruction accounting. */
+                        qemu_notify_event();
+                    }
+                }
                 if (r == EXCP_DEBUG) {
                     cpu_handle_guest_debug(cpu);
                     break;
                 } else if (r == EXCP_ATOMIC) {
-                    bql_unlock();
-                    cpu_exec_step_atomic(cpu);
-                    bql_lock();
                     break;
                 }
             } else if (cpu->stop) {
