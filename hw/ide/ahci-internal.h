@@ -194,6 +194,7 @@ enum AHCIPortIRQ {
 
 #define STATE_RUN                         0
 #define STATE_RESET                       1
+#define STATE_FATAL                       2
 
 #define SATA_SCR_SSTATUS_DET_NODEV        0x0
 #define SATA_SCR_SSTATUS_DET_DEV_PRESENT_PHY_UP 0x3

@@ -49,6 +49,11 @@ typedef struct AHCIState {
 } AHCIState;
 
 
+/* SoC adapters report a failed DMA/transport transaction without a CPU abort.
+ * Fatal errors retain CI until software stops or resets the port. */
+void ahci_port_error(AHCIState *s, unsigned port, uint32_t issued,
+                     uint32_t irq, uint32_t serr, bool fatal);
+
 void ahci_ide_create_devs(AHCIState *ahci, DriveInfo **hd);
 
 #endif /* HW_IDE_AHCI_H */

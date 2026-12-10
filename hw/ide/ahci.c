@@ -211,6 +211,27 @@ static void ahci_trigger_irq(AHCIState *s, AHCIDevice *d,
     ahci_check_irq(s);
 }
 
+void ahci_port_error(AHCIState *s, unsigned port, uint32_t issued,
+                     uint32_t irq, uint32_t serr, bool fatal)
+{
+    AHCIDevice *d = &s->dev[port];
+    AHCIPortRegs *pr = &d->port_regs;
+    uint32_t pending = pr->cmd_issue | issued;
+
+    if (fatal) {
+        /* This hook is for the non-NCQ i.MX6 adapter. Cancel any active DMA
+         * before exposing the error; a delayed callback must not resume it. */
+        d->port_state = STATE_FATAL;
+        ide_bus_reset(&d->port);
+        d->busy_slot = -1;
+        pr->cmd_issue = pending;
+        pr->tfdata &= ~(BUSY_STAT | DRQ_STAT);
+    }
+    pr->scr_err |= serr;
+    pr->irq_stat |= irq;
+    ahci_check_irq(s);
+}
+
 static void map_page(AddressSpace *as, uint8_t **ptr, uint64_t addr,
                      uint32_t wanted)
 {
@@ -301,6 +322,9 @@ static void ahci_port_write(AHCIState *s, int port, int offset, uint32_t val)
         if ((pr->cmd & PORT_CMD_START) && !(val & PORT_CMD_START)) {
             pr->scr_act = 0;
             pr->cmd_issue = 0;
+            if (s->dev[port].port_state == STATE_FATAL) {
+                s->dev[port].port_state = STATE_RUN;
+            }
         }
 
         /* Block any Read-only fields from being set;
@@ -564,7 +588,8 @@ static void check_cmd(AHCIState *s, int port)
     AHCIPortRegs *pr = &s->dev[port].port_regs;
     uint8_t slot;
 
-    if ((pr->cmd & PORT_CMD_START) && pr->cmd_issue) {
+    if (s->dev[port].port_state != STATE_FATAL &&
+        (pr->cmd & PORT_CMD_START) && pr->cmd_issue) {
         for (slot = 0; (slot < 32) && pr->cmd_issue; slot++) {
             if (pr->cmd_issue & (1U << slot)) {
                 handle_cmd(s, port, slot);
@@ -633,12 +658,17 @@ static void ahci_reset_port(AHCIState *s, int port)
 
     pr->scr_stat = 0;
     pr->scr_err = 0;
+    /* PRCS reflects SERR.DIAG_N, including when reset clears SERR.
+     * Recompute IRQ before the no-media early return as well. */
+    pr->irq_stat &= ~PORT_IRQ_PHYRDY;
+    ahci_check_irq(s);
     pr->scr_act = 0;
     pr->tfdata = 0x7F;
     pr->sig = 0xFFFFFFFF;
     pr->cmd_issue = 0;
     d->busy_slot = -1;
     d->init_d2h_sent = false;
+    d->port_state = STATE_RUN;
 
     ide_state = &s->dev[port].port.ifs[0];
     if (!ide_state->blk) {
