@@ -17,6 +17,7 @@
 #include "hw/arm/machines-qom.h"
 #include "hw/core/boards.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/core/sysbus.h"
 #include "qemu/error-report.h"
 #include "system/qtest.h"
 
@@ -25,6 +26,7 @@ struct SabreliteMachineState {
 
     FslIMX6State soc;
     CanBusState *canbus[FSL_IMX6_NUM_CANS];
+    bool dgl_sata;
 };
 
 #define TYPE_SABRELITE_MACHINE MACHINE_TYPE_NAME("sabrelite")
@@ -110,6 +112,19 @@ static void sabrelite_init(MachineState *machine)
         }
     }
 
+    if (s->dgl_sata) {
+        DeviceState *sata = qdev_new("dgl-imx6-sata");
+        SysBusDevice *busdev = SYS_BUS_DEVICE(sata);
+
+        object_property_set_link(OBJECT(sata), "dma-ram", OBJECT(machine->ram),
+                                 &error_fatal);
+        sysbus_realize_and_unref(busdev, &error_fatal);
+        sysbus_mmio_map(busdev, 0, FSL_IMX6_SATA_ADDR);
+        sysbus_mmio_map_overlap(busdev, 1, 0x020e0034, 1);
+        sysbus_connect_irq(busdev, 0,
+            qdev_get_gpio_in(DEVICE(&s->soc.a9mpcore), FSL_IMX6_SATA_IRQ));
+    }
+
     sabrelite_binfo.ram_size = machine->ram_size;
     sabrelite_binfo.secure_boot = true;
     sabrelite_binfo.write_secondary_boot = sabrelite_write_secondary;
@@ -135,6 +150,16 @@ static void sabrelite_machine_instance_init(Object *obj)
                              0);
 }
 
+static bool sabrelite_get_dgl_sata(Object *obj, Error **errp)
+{
+    return SABRELITE_MACHINE(obj)->dgl_sata;
+}
+
+static void sabrelite_set_dgl_sata(Object *obj, bool enabled, Error **errp)
+{
+    SABRELITE_MACHINE(obj)->dgl_sata = enabled;
+}
+
 static void sabrelite_machine_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -145,6 +170,10 @@ static void sabrelite_machine_class_init(ObjectClass *oc, const void *data)
     mc->ignore_memory_transaction_failures = true;
     mc->default_ram_id = "sabrelite.ram";
     mc->auto_create_sdcard = true;
+    object_class_property_add_bool(oc, "dgl-sata", sabrelite_get_dgl_sata,
+                                   sabrelite_set_dgl_sata);
+    object_class_property_set_description(oc, "dgl-sata",
+                                          "Enable the EmbedRunner SATA fixture");
 }
 
 static const TypeInfo sabrelite_machine_init_typeinfo = {
