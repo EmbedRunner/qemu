@@ -261,17 +261,10 @@ static void imx6_ccm_update_arm_clock(IMX6CCMState *s)
     clock_update_hz(s->periphclk, hz);
 }
 
-static int imx6_ccm_post_load(void *opaque, int version)
-{
-    imx6_ccm_update_arm_clock(opaque);
-    return 0;
-}
-
 static const VMStateDescription vmstate_imx6_ccm = {
     .name = TYPE_IMX6_CCM,
     .version_id = 2,
-    .minimum_version_id = 1,
-    .post_load = imx6_ccm_post_load,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(ccm, IMX6CCMState, CCM_MAX),
         VMSTATE_UINT32_ARRAY(analog, IMX6CCMState, CCM_ANALOG_MAX),

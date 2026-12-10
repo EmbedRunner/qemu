@@ -319,11 +319,20 @@ static const VMStateDescription vmstate_timerblock = {
     }
 };
 
+/* Keep legacy unwired 100 MHz streams, reject ambiguous connected clocks. */
+static int arm_mptimer_post_load(void *opaque, int version)
+{
+    ARMMPTimerState *s = opaque;
+    return version < 4 && clock_has_source(s->clk) ? -EINVAL : 0;
+}
+
 static const VMStateDescription vmstate_arm_mptimer = {
     .name = "arm_mptimer",
-    .version_id = 3,
+    .version_id = 4,
     .minimum_version_id = 3,
+    .post_load = arm_mptimer_post_load,
     .fields = (const VMStateField[]) {
+        VMSTATE_CLOCK_V(clk, ARMMPTimerState, 4),
         VMSTATE_STRUCT_VARRAY_UINT32(timerblock, ARMMPTimerState, num_cpu,
                                      3, vmstate_timerblock, TimerBlock),
         VMSTATE_END_OF_LIST()

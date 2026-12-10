@@ -384,11 +384,20 @@ static const VMStateDescription vmstate_a9_gtimer_control = {
     }
 };
 
+/* Old streams lack the connected input clock; its rate is not recoverable. */
+static int a9_gtimer_post_load(void *opaque, int version)
+{
+    A9GTimerState *s = opaque;
+    return version < 2 && clock_has_source(s->clk) ? -EINVAL : 0;
+}
+
 static const VMStateDescription vmstate_a9_gtimer = {
     .name = "arm.cortex-a9-global-timer",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
+    .post_load = a9_gtimer_post_load,
     .fields = (const VMStateField[]) {
+        VMSTATE_CLOCK_V(clk, A9GTimerState, 2),
         VMSTATE_TIMER_PTR(timer, A9GTimerState),
         VMSTATE_UINT64(counter, A9GTimerState),
         VMSTATE_UINT64(ref_counter, A9GTimerState),
