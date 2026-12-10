@@ -24,6 +24,8 @@
 #include "hw/core/hw-error.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-clock.h"
+#include "qemu/host-utils.h"
 #include "hw/timer/a9gtimer.h"
 #include "migration/vmstate.h"
 #include "qapi/error.h"
@@ -65,7 +67,16 @@ static inline uint64_t a9_gtimer_get_conv(A9GTimerState *s)
     uint64_t prescale = extract32(s->control, R_CONTROL_PRESCALER_SHIFT,
                                   R_CONTROL_PRESCALER_LEN);
 
-    return (prescale + 1) * 10;
+    return (prescale + 1) * NANOSECONDS_PER_SECOND;
+}
+
+/* Prescale * nanoseconds/second exceeds 32 bits; muldiv64 truncates it. */
+static uint64_t a9_gtimer_muldiv(uint64_t a, uint64_t b, uint64_t c)
+{
+    uint64_t low, high;
+    mulu64(&low, &high, a, b);
+    divu128(&low, &high, c);
+    return high ? UINT64_MAX : low;
 }
 
 static A9GTimerUpdate a9_gtimer_get_update(A9GTimerState *s)
@@ -74,7 +85,8 @@ static A9GTimerUpdate a9_gtimer_get_update(A9GTimerState *s)
 
     ret.now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     ret.new = s->ref_counter +
-              (ret.now - s->cpu_ref_time) / a9_gtimer_get_conv(s);
+              a9_gtimer_muldiv(ret.now - s->cpu_ref_time,
+                               clock_get_hz(s->clk), a9_gtimer_get_conv(s));
     return ret;
 }
 
@@ -114,10 +126,13 @@ static void a9_gtimer_update(A9GTimerState *s, bool sync)
     }
 
     timer_del(s->timer);
-    if (next_cdiff) {
+    if (next_cdiff && clock_get_hz(s->clk)) {
         DB_PRINT("scheduling qemu_timer to fire again in %"
                  PRIx64 " cycles\n", next_cdiff);
-        timer_mod(s->timer, update.now + next_cdiff * a9_gtimer_get_conv(s));
+        uint64_t delta = a9_gtimer_muldiv(next_cdiff, a9_gtimer_get_conv(s),
+                                           clock_get_hz(s->clk));
+        timer_mod(s->timer, delta >= INT64_MAX - update.now ? INT64_MAX :
+                  update.now + delta + 1);
     }
 
     if (s->control & R_CONTROL_TIMER_ENABLE) {
@@ -128,6 +143,21 @@ static void a9_gtimer_update(A9GTimerState *s, bool sync)
         s->cpu_ref_time = update.now;
         s->ref_counter = s->counter;
     }
+}
+
+static void a9_gtimer_clock(void *opaque, ClockEvent event)
+{
+    A9GTimerState *s = opaque;
+    if (!s->timer) { return; }
+    /* Latch the old-rate counter before the clock changes. */
+    a9_gtimer_update(s, event == ClockPreUpdate);
+}
+
+static void a9_gtimer_init(Object *obj)
+{
+    A9GTimerState *s = A9_GTIMER(obj);
+    s->clk = qdev_init_clock_in(DEVICE(obj), "periphclk", a9_gtimer_clock, s,
+                                ClockPreUpdate | ClockUpdate);
 }
 
 static void a9_gtimer_update_no_sync(void *opaque)
@@ -301,6 +331,7 @@ static void a9_gtimer_realize(DeviceState *dev, Error **errp)
     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
     int i;
 
+    if (!clock_has_source(s->clk)) { clock_set_hz(s->clk, 100000000); }
     if (s->num_cpu < 1 || s->num_cpu > A9_GTIMER_MAX_CPUS) {
         error_setg(errp, "%s: num-cpu must be between 1 and %d",
                    __func__, A9_GTIMER_MAX_CPUS);
@@ -391,6 +422,7 @@ static const TypeInfo a9_gtimer_info = {
     .name          = TYPE_A9_GTIMER,
     .parent        = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(A9GTimerState),
+    .instance_init = a9_gtimer_init,
     .class_init    = a9_gtimer_class_init,
 };
 

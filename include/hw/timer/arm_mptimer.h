@@ -23,11 +23,13 @@
 
 #include "hw/core/sysbus.h"
 #include "qom/object.h"
+#include "hw/core/clock.h"
 
 #define ARM_MPTIMER_MAX_CPUS 4
 
 /* State of a single timer or watchdog block */
 typedef struct {
+    Clock *clk;
     uint32_t control;
     uint32_t status;
     struct ptimer_state *timer;
@@ -43,6 +45,8 @@ struct ARMMPTimerState {
     SysBusDevice parent_obj;
     /*< public >*/
 
+    Clock *clk;
+    bool clock_was_off;
     uint32_t num_cpu;
     TimerBlock timerblock[ARM_MPTIMER_MAX_CPUS];
     MemoryRegion iomem;

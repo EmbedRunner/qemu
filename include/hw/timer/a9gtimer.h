@@ -25,6 +25,7 @@
 
 #include "hw/core/sysbus.h"
 #include "qom/object.h"
+#include "hw/core/clock.h"
 
 #define A9_GTIMER_MAX_CPUS 4
 
@@ -77,6 +78,7 @@ struct A9GTimerState {
     MemoryRegion iomem;
     /* static props */
     uint32_t num_cpu;
+    Clock *clk;
 
     QEMUTimer *timer;
 

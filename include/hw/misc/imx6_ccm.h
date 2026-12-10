@@ -14,6 +14,7 @@
 #include "hw/misc/imx_ccm.h"
 #include "qemu/bitops.h"
 #include "qom/object.h"
+#include "hw/core/clock.h"
 
 #define CCM_CCR 0
 #define CCM_CCDR 1
@@ -194,6 +195,7 @@ struct IMX6CCMState {
     MemoryRegion ioccm;
     MemoryRegion ioanalog;
 
+    Clock *periphclk;
     uint32_t ccm[CCM_MAX];
     uint32_t analog[CCM_ANALOG_MAX];
 

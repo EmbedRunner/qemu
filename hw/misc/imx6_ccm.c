@@ -13,6 +13,7 @@
 #include "qemu/osdep.h"
 #include "hw/misc/imx6_ccm.h"
 #include "migration/vmstate.h"
+#include "hw/core/qdev-clock.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "trace.h"
@@ -231,13 +232,50 @@ static const char *imx6_analog_reg_name(uint32_t reg)
 
 #define CKIH_FREQ 24000000 /* 24MHz crystal input */
 
+/* IMX6DQRM rev 4, 18.6.3/4 and 18.7.1; Cortex-A9 PERIPHCLK is ARM/2. */
+static void imx6_ccm_update_arm_clock(IMX6CCMState *s)
+{
+    uint32_t ccsr = s->ccm[CCM_CCSR], pll = s->analog[CCM_ANALOG_PLL_ARM];
+    uint64_t hz = 24000000;
+    if (ccsr & (1u << 2)) {
+        if (ccsr & (1u << 8)) {
+            uint32_t sys = s->analog[CCM_ANALOG_PLL_SYS];
+            if ((sys & (3u << 14)) || !(sys & (1u << 13))) {
+                hz = 0;
+            } else if (!(sys & (1u << 16))) {
+                hz = (sys & (1u << 12)) ? 0 : hz * ((sys & 1) ? 22 : 20);
+            }
+            if (!(ccsr & (1u << 3))) {
+                unsigned frac = (s->analog[CCM_ANALOG_PFD_528] >> 16) & 63;
+                hz = (frac && !(s->analog[CCM_ANALOG_PFD_528] & (1u << 23)))
+                     ? hz * 18 / frac : 0;
+            }
+        }
+    } else if ((pll & (3u << 14)) || !(pll & (1u << 13))) {
+        hz = 0; /* no connected external reference */
+    } else if (!(pll & (1u << 16))) {
+        unsigned div = pll & 127;
+        hz = ((pll & (1u << 12)) || div < 54 || div > 108) ? 0 : hz * div / 2;
+    }
+    hz /= 2 * (1 + (s->ccm[CCM_CACRR] & 7));
+    clock_update_hz(s->periphclk, hz);
+}
+
+static int imx6_ccm_post_load(void *opaque, int version)
+{
+    imx6_ccm_update_arm_clock(opaque);
+    return 0;
+}
+
 static const VMStateDescription vmstate_imx6_ccm = {
     .name = TYPE_IMX6_CCM,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
+    .post_load = imx6_ccm_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(ccm, IMX6CCMState, CCM_MAX),
         VMSTATE_UINT32_ARRAY(analog, IMX6CCMState, CCM_ANALOG_MAX),
+        VMSTATE_CLOCK_V(periphclk, IMX6CCMState, 2),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -485,6 +523,7 @@ static void imx6_ccm_reset(DeviceState *dev)
     s->analog[CCM_ANALOG_PLL_VIDEO] |= CCM_ANALOG_PLL_LOCK;
     s->analog[CCM_ANALOG_PLL_MLB]   |= CCM_ANALOG_PLL_LOCK;
     s->analog[CCM_ANALOG_PLL_ENET]  |= CCM_ANALOG_PLL_LOCK;
+    imx6_ccm_update_arm_clock(s);
 }
 
 static uint64_t imx6_ccm_read(void *opaque, hwaddr offset, unsigned size)
@@ -513,6 +552,7 @@ static void imx6_ccm_write(void *opaque, hwaddr offset, uint64_t value,
      * cannot be written to.
      */
     s->ccm[index] = (uint32_t)value;
+    imx6_ccm_update_arm_clock(s);
 }
 
 static uint64_t imx6_analog_read(void *opaque, hwaddr offset, unsigned size)
@@ -702,6 +742,7 @@ static void imx6_analog_write(void *opaque, hwaddr offset, uint64_t value,
         s->analog[index] = value;
         break;
     }
+    imx6_ccm_update_arm_clock(s);
 }
 
 static const struct MemoryRegionOps imx6_ccm_ops = {
@@ -744,6 +785,7 @@ static void imx6_ccm_init(Object *obj)
     SysBusDevice *sd = SYS_BUS_DEVICE(obj);
     IMX6CCMState *s = IMX6_CCM(obj);
 
+    s->periphclk = qdev_init_clock_out(dev, "periphclk");
     /* initialize a container for the all memory range */
     memory_region_init(&s->container, OBJECT(dev), TYPE_IMX6_CCM, 0x5000);
 

@@ -24,6 +24,7 @@
 #include "hw/core/irq.h"
 #include "hw/core/ptimer.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-clock.h"
 #include "hw/timer/arm_mptimer.h"
 #include "migration/vmstate.h"
 #include "qapi/error.h"
@@ -59,9 +60,34 @@ static inline void timerblock_update_irq(TimerBlock *tb)
 }
 
 /* Return conversion factor from mpcore timer ticks to qemu timer ticks.  */
-static inline uint32_t timerblock_scale(uint32_t control)
+static void timerblock_clock(TimerBlock *tb)
 {
-    return (((control >> 8) & 0xff) + 1) * 10;
+    uint64_t hz = clock_get_hz(tb->clk) / (((tb->control >> 8) & 0xff) + 1);
+    if (hz) {
+        ptimer_set_freq(tb->timer, hz);
+    } else {
+        ptimer_stop(tb->timer);
+    }
+}
+
+static void arm_mptimer_clock(void *opaque, ClockEvent event)
+{
+    ARMMPTimerState *s = opaque;
+    if (event == ClockPreUpdate) {
+        s->clock_was_off = !clock_get_hz(s->clk);
+        return;
+    }
+    for (unsigned i = 0; i < s->num_cpu; i++) {
+        TimerBlock *tb = &s->timerblock[i];
+        if (!tb->timer) { continue; }
+        ptimer_transaction_begin(tb->timer);
+        timerblock_clock(tb);
+        if (s->clock_was_off && clock_get_hz(s->clk) &&
+            (tb->control & 1) && ptimer_get_count(tb->timer)) {
+            ptimer_run(tb->timer, !(tb->control & 2));
+        }
+        ptimer_transaction_commit(tb->timer);
+    }
 }
 
 /* Must be called within a ptimer transaction block */
@@ -133,7 +159,7 @@ static void timerblock_write(void *opaque, hwaddr addr,
             ptimer_stop(tb->timer);
         }
         ptimer_set_limit(tb->timer, value, 1);
-        timerblock_run(tb->timer, control, value);
+        if (clock_get_hz(tb->clk)) { timerblock_run(tb->timer, control, value); }
         ptimer_transaction_commit(tb->timer);
         break;
     case 4: /* Counter.  */
@@ -146,7 +172,7 @@ static void timerblock_write(void *opaque, hwaddr addr,
             ptimer_stop(tb->timer);
         }
         timerblock_set_count(tb->timer, control, &value);
-        timerblock_run(tb->timer, control, value);
+        if (clock_get_hz(tb->clk)) { timerblock_run(tb->timer, control, value); }
         ptimer_transaction_commit(tb->timer);
         break;
     case 8: /* Control.  */
@@ -154,8 +180,9 @@ static void timerblock_write(void *opaque, hwaddr addr,
         if ((control & 3) != (value & 3)) {
             ptimer_stop(tb->timer);
         }
+        tb->control = value;
         if ((control & 0xff00) != (value & 0xff00)) {
-            ptimer_set_period(tb->timer, timerblock_scale(value));
+            timerblock_clock(tb);
         }
         if (value & 1) {
             uint64_t count = ptimer_get_count(tb->timer);
@@ -163,7 +190,7 @@ static void timerblock_write(void *opaque, hwaddr addr,
             if ((value & 2) && count == 0) {
                 timerblock_set_count(tb->timer, value, &count);
             }
-            timerblock_run(tb->timer, value, count);
+            if (clock_get_hz(tb->clk)) { timerblock_run(tb->timer, value, count); }
         }
         tb->control = value;
         ptimer_transaction_commit(tb->timer);
@@ -222,7 +249,7 @@ static void timerblock_reset(TimerBlock *tb)
         ptimer_transaction_begin(tb->timer);
         ptimer_stop(tb->timer);
         ptimer_set_limit(tb->timer, 0, 1);
-        ptimer_set_period(tb->timer, timerblock_scale(0));
+        timerblock_clock(tb);
         ptimer_transaction_commit(tb->timer);
     }
 }
@@ -241,6 +268,7 @@ static void arm_mptimer_init(Object *obj)
 {
     ARMMPTimerState *s = ARM_MPTIMER(obj);
 
+    s->clk = qdev_init_clock_in(DEVICE(obj), "periphclk", arm_mptimer_clock, s, ClockPreUpdate | ClockUpdate);
     memory_region_init_io(&s->iomem, obj, &arm_thistimer_ops, s,
                           "arm_mptimer_timer", 0x20);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
@@ -252,6 +280,7 @@ static void arm_mptimer_realize(DeviceState *dev, Error **errp)
     ARMMPTimerState *s = ARM_MPTIMER(dev);
     int i;
 
+    if (!clock_has_source(s->clk)) { clock_set_hz(s->clk, 100000000); }
     if (s->num_cpu < 1 || s->num_cpu > ARM_MPTIMER_MAX_CPUS) {
         error_setg(errp, "num-cpu must be between 1 and %d",
                    ARM_MPTIMER_MAX_CPUS);
@@ -269,6 +298,7 @@ static void arm_mptimer_realize(DeviceState *dev, Error **errp)
      */
     for (i = 0; i < s->num_cpu; i++) {
         TimerBlock *tb = &s->timerblock[i];
+        tb->clk = s->clk;
         tb->timer = ptimer_init(timerblock_tick, tb, PTIMER_POLICY);
         sysbus_init_irq(sbd, &tb->irq);
         memory_region_init_io(&tb->iomem, OBJECT(s), &timerblock_ops, tb,

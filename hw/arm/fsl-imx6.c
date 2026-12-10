@@ -26,6 +26,7 @@
 #include "hw/usb/imx-usb-phy.h"
 #include "hw/core/boards.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-clock.h"
 #include "system/system.h"
 #include "chardev/char.h"
 #include "qemu/error-report.h"
@@ -124,6 +125,12 @@ static void fsl_imx6_realize(DeviceState *dev, Error **errp)
         return;
     }
 
+    qdev_connect_clock_in(DEVICE(&s->a9mpcore.mptimer), "periphclk",
+                          qdev_get_clock_out(DEVICE(&s->ccm), "periphclk"));
+    qdev_connect_clock_in(DEVICE(&s->a9mpcore.wdt), "periphclk",
+                          qdev_get_clock_out(DEVICE(&s->ccm), "periphclk"));
+    qdev_connect_clock_in(DEVICE(&s->a9mpcore.gtimer), "periphclk",
+                          qdev_get_clock_out(DEVICE(&s->ccm), "periphclk"));
     for (i = 0; i < smp_cpus; i++) {
         snprintf(name, NAME_SIZE, "cpu%d", i);
         object_initialize_child(OBJECT(dev), name, &s->cpu[i],
