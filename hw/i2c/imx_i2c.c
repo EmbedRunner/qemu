@@ -64,11 +64,12 @@ static void imx_i2c_reset(DeviceState *dev)
 {
     IMXI2CState *s = IMX_I2C(dev);
 
-    if (s->address != ADDR_RESET) {
+    if (s->address != ADDR_RESET || s->restart_address != ADDR_RESET) {
         i2c_end_transfer(s->bus);
     }
 
     s->address    = ADDR_RESET;
+    s->restart_address = ADDR_RESET;
     s->iadr       = IADR_RESET;
     s->ifdr       = IFDR_RESET;
     s->i2cr       = I2CR_RESET;
@@ -124,6 +125,13 @@ static uint64_t imx_i2c_read(void *opaque, hwaddr offset,
             } else {
                 /* get the next byte */
                 ret = i2c_recv(s->bus);
+                /*
+                 * I2CR[TXAK] is the acknowledge the controller drives for the
+                 * byte it receives (IMX6DQRM 35.7.3): set, it NACKs it.
+                 */
+                if (s->i2cr & I2CR_TXAK) {
+                    i2c_nack(s->bus);
+                }
                 imx_i2c_raise_interrupt(s);
             }
 
@@ -184,19 +192,24 @@ static void imx_i2c_write(void *opaque, hwaddr offset,
                  * if we unset the master mode then it ends the ongoing
                  * transfer if any
                  */
-                if (s->address != ADDR_RESET) {
+                if (s->address != ADDR_RESET ||
+                    s->restart_address != ADDR_RESET) {
                     i2c_end_transfer(s->bus);
                     s->address = ADDR_RESET;
+                    s->restart_address = ADDR_RESET;
                 }
             }
 
             if (s->i2cr & I2CR_RSTA) { /* Restart */
-                /* if this is a restart then it ends the ongoing transfer */
+                /*
+                 * A repeated START keeps the transfer: the next address byte
+                 * restarts it (IMX6DQRM 35.7.3). RSTA always reads as 0.
+                 */
                 if (s->address != ADDR_RESET) {
-                    i2c_end_transfer(s->bus);
+                    s->restart_address = s->address;
                     s->address = ADDR_RESET;
-                    s->i2cr &= ~I2CR_RSTA;
                 }
+                s->i2cr &= ~I2CR_RSTA;
             }
         }
         break;
@@ -229,10 +242,28 @@ static void imx_i2c_write(void *opaque, hwaddr offset,
         if (imx_i2c_is_master(s)) {
             /* If this is the first write cycle then it is the slave addr */
             if (s->address == ADDR_RESET) {
+                bool restart = s->restart_address != ADDR_RESET;
+
+                /*
+                 * QEMU's I2C core sends a repeated START to the devices of the
+                 * open transfer; to reach another address, end it first.
+                 */
+                if (restart && extract32(s->restart_address, 1, 7) !=
+                               extract32(s->i2dr_write, 1, 7)) {
+                    i2c_end_transfer(s->bus);
+                    restart = false;
+                }
+                s->restart_address = ADDR_RESET;
                 if (i2c_start_transfer(s->bus, extract32(s->i2dr_write, 1, 7),
                                        extract32(s->i2dr_write, 0, 1))) {
                     /* if non zero is returned, the address is not valid */
                     s->i2sr |= I2SR_RXAK;
+                    if (restart) {
+                        /* A NACKed repeated START leaves the transfer open. */
+                        i2c_end_transfer(s->bus);
+                    }
+                    /* The byte transfer completed, NACKed (IMX6DQRM 35.7.4). */
+                    imx_i2c_raise_interrupt(s);
                 } else {
                     s->address = s->i2dr_write;
                     s->i2sr &= ~I2SR_RXAK;
@@ -244,6 +275,8 @@ static void imx_i2c_write(void *opaque, hwaddr offset,
                     s->i2sr |= I2SR_RXAK;
                     s->address = ADDR_RESET;
                     i2c_end_transfer(s->bus);
+                    /* The byte transfer completed, NACKed (IMX6DQRM 35.7.4). */
+                    imx_i2c_raise_interrupt(s);
                 } else {
                     s->i2sr &= ~I2SR_RXAK;
                     imx_i2c_raise_interrupt(s);

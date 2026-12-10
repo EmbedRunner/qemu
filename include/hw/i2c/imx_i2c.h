@@ -76,6 +76,12 @@ struct IMXI2CState {
     qemu_irq irq;
 
     uint16_t  address;
+    /*
+     * Address byte of a transfer kept open by I2CR[RSTA] until the next address
+     * byte (a repeated START), ADDR_RESET otherwise. Not migrated: it only lives
+     * inside a transfer, and EmbedRunner rejects snapshots in the middle of one.
+     */
+    uint16_t  restart_address;
 
     uint16_t iadr;
     uint16_t ifdr;
