@@ -17,7 +17,7 @@
 #include "hw/arm/boot.h"
 #include "system/runstate.h"
 #include "qemu/timer.h"
-#include "dgl_link.h"
+#include <dgl_link.h>
 
 #define TYPE_DGL_NODE_MACHINE MACHINE_TYPE_NAME("dgl-node")
 OBJECT_DECLARE_SIMPLE_TYPE(DglNodeMachineState, DGL_NODE_MACHINE)

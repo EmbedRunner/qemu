@@ -19,6 +19,10 @@ is compiled locally from ``firmware/imx6q-disk`` using Clang and LLD.
 
     EMRUN_SDK_DIR=/path/to/embedrunner-sdk scripts/build-embedrunner.sh
 
+Set ``EMRUN_QEMU_MODE=dev`` to build against an SDK working tree. This
+stages its header and static library together, including local edits.
+The default build mode checks the pinned SDK revision.
+
 The default binary is ``build/qemu-build/qemu-system-aarch64``. Set
 ``DGL_QEMU_BUILD_DIR`` for another output directory or ``DGL_QEMU_TARGETS``
 for another target list. QEMU's usual host build dependencies also apply.

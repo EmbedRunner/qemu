@@ -10,15 +10,25 @@ sdk="${EMRUN_SDK_DIR:-$root/../embedrunner-sdk}"
 bridge="$root/hw/embedrunner"
 sdk_rev="$(cat "$bridge/SDK_REVISION")"
 
-if [[ "$(git -C "$sdk" rev-parse HEAD 2>/dev/null || true)" != "$sdk_rev" ]]; then
-    printf 'Set EMRUN_SDK_DIR to an EmbedRunner SDK checkout at %s.\n' "$sdk_rev" >&2
-    exit 1
-fi
-git -C "$sdk" diff --quiet "$sdk_rev" -- Cargo.toml Cargo.lock crates || {
-    echo 'The SDK build inputs differ from the pinned revision.' >&2
-    exit 1
-}
-cmp "$sdk/crates/emrun-bridge-ffi/include/dgl_link.h" "$bridge/dgl_link.h"
+mode="${EMRUN_QEMU_MODE:-pinned}"
+header="$sdk/crates/emrun-bridge-ffi/include/dgl_link.h"
+cargo_args=(build --release --manifest-path "$sdk/Cargo.toml" -p emrun-bridge-ffi)
+case "$mode" in
+    pinned)
+        if [[ "$(git -C "$sdk" rev-parse HEAD 2>/dev/null || true)" != "$sdk_rev" ]]; then
+            printf 'Set EMRUN_SDK_DIR to an EmbedRunner SDK checkout at %s.\n' "$sdk_rev" >&2
+            exit 1
+        fi
+        if [[ -n "$(git -C "$sdk" status --porcelain --untracked-files=all -- Cargo.toml Cargo.lock crates)" ]]; then
+            echo 'The SDK build inputs differ from the pinned revision.' >&2
+            exit 1
+        fi
+        cmp "$header" "$bridge/dgl_link.h"
+        cargo_args+=(--locked)
+        ;;
+    dev) ;;
+    *) printf 'Unknown EMRUN_QEMU_MODE: %s\n' "$mode" >&2; exit 1 ;;
+esac
 
 mkdir -p "$build" "$bridge/lib"
 build="$(cd "$build" && pwd)"
@@ -48,8 +58,11 @@ if not header.exists() or header.read_text() != content:
     header.write_text(content)
 PYROM
 
-CARGO_TARGET_DIR="$build/sdk-target" cargo build --locked --release \
-    --manifest-path "$sdk/Cargo.toml" -p emrun-bridge-ffi
+CARGO_TARGET_DIR="$build/sdk-target" cargo "${cargo_args[@]}"
+staged_header="$bridge/lib/dgl_link.h"
+if ! cmp -s "$header" "$staged_header"; then
+    cp "$header" "$staged_header"
+fi
 library="$build/sdk-target/release/libemrun_bridge_ffi.a"
 staged_library="$bridge/lib/libemrun_bridge_ffi.a"
 if ! cmp -s "$library" "$staged_library"; then

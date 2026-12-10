@@ -5,7 +5,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
-#include "dgl_link.h"
+#include <dgl_link.h>
 
 DglLink *dgl_link_open(const char *name, const char *node_name, char *err, size_t err_len)
 {

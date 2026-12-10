@@ -15,10 +15,11 @@ if fs.exists(dgl_lib)
   else
     dgl_link_args += ['-lpthread', '-ldl', '-lm', '-lrt']
   endif
-  dgl_link = declare_dependency(link_args: dgl_link_args)
+  dgl_link = declare_dependency(include_directories: include_directories('lib'),
+                                link_args: dgl_link_args)
   dgl_link_src = []
 else
-  dgl_link = declare_dependency()
+  dgl_link = declare_dependency(include_directories: include_directories('.'))
   dgl_link_src = files('dgl-link-stub.c')
 endif
 
