@@ -49,6 +49,7 @@ enum IMX2WdtRegisters {
 #define IMX2_WDT_SEQ2           0xAAAA      /* service sequence 2 */
 
 /* Reset Status Register definitions */
+#define IMX2_WDT_WRSR_POR       BIT(4)      /* Power-on reset */
 #define IMX2_WDT_WRSR_TOUT      BIT(1)      /* Reset due to Timeout */
 #define IMX2_WDT_WRSR_SFTW      BIT(0)      /* Reset due to software reset */
 
@@ -70,6 +71,8 @@ struct IMX2WdtState {
     /*< public >*/
     MemoryRegion mmio;
     qemu_irq irq;
+    qemu_irq wdog_b;
+    bool wdog_b_timeout; /* POR-only output latch; retained across warm reset. */
 
     struct ptimer_state *timer;
     struct ptimer_state *itimer;
