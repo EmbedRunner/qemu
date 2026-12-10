@@ -2834,4 +2834,8 @@ bool ram_block_discard_is_required(void);
 void ram_block_add_cpr_blocker(RAMBlock *rb, Error **errp);
 void ram_block_del_cpr_blocker(RAMBlock *rb);
 
+/* EmbedRunner: observe one TCG CPU MMIO fragment with its translated address. */
+void dgl_trace_cpu_mmio(uint64_t addr, uint64_t va, int cpu, uint64_t value,
+                        MemOp op, bool write, MemTxResult result);
+
 #endif

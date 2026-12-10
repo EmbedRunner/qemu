@@ -1948,6 +1948,8 @@ static uint64_t int_ld_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
 
         r = memory_region_dispatch_read(mr, mr_offset, &val,
                                         this_mop, full->attrs);
+        dgl_trace_cpu_mmio(full->phys_addr | (addr & ~TARGET_PAGE_MASK),
+                           addr, cpu->cpu_index, val, this_mop, false, r);
         if (unlikely(r != MEMTX_OK)) {
             io_failed(cpu, full, addr, this_size, type, mmu_idx, r, ra);
         }
@@ -2461,6 +2463,8 @@ static uint64_t int_st_mmio_leN(CPUState *cpu, CPUTLBEntryFull *full,
 
         r = memory_region_dispatch_write(mr, mr_offset, val_le,
                                          this_mop, full->attrs);
+        dgl_trace_cpu_mmio(full->phys_addr | (addr & ~TARGET_PAGE_MASK),
+                           addr, cpu->cpu_index, val_le, this_mop, true, r);
         if (unlikely(r != MEMTX_OK)) {
             io_failed(cpu, full, addr, this_size, MMU_DATA_STORE,
                       mmu_idx, r, ra);

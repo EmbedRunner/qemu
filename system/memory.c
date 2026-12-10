@@ -15,6 +15,8 @@
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#include "qemu/timer.h"
+#include "qemu/cutils.h"
 #include "qapi/error.h"
 #include "system/memory.h"
 #include "qapi/visitor.h"
@@ -1560,6 +1562,112 @@ MemTxResult memory_region_dispatch_write(MemoryRegion *mr,
                                       memory_region_write_with_attrs_accessor,
                                       mr, attrs);
     }
+}
+
+/* Bounded opt-in observation of TCG CPU MMIO, before fault delivery. */
+#define DGL_TRACE_RANGES 32
+static struct {
+    uint64_t lo, hi;
+} dgl_trace_ranges[DGL_TRACE_RANGES];
+static unsigned dgl_trace_nr;
+static uint64_t dgl_trace_limit = 100000, dgl_trace_seen, dgl_trace_emitted;
+static gsize dgl_trace_once;
+static GMutex dgl_trace_lock;
+
+static void dgl_trace_summary(void)
+{
+    g_mutex_lock(&dgl_trace_lock);
+    fprintf(stderr, "DGL_MMIO_SUMMARY seen=%"PRIu64" emitted=%"PRIu64
+            " dropped=%"PRIu64"\n", dgl_trace_seen, dgl_trace_emitted,
+            dgl_trace_seen - dgl_trace_emitted);
+    g_mutex_unlock(&dgl_trace_lock);
+}
+
+static void dgl_trace_init(void)
+{
+    const char *config = getenv("DGL_MMIO_TRACE");
+    const char *limit = getenv("DGL_MMIO_TRACE_LIMIT");
+    g_auto(GStrv) ranges = NULL;
+    g_mutex_init(&dgl_trace_lock);
+    if (!config) {
+        return;
+    }
+    if (limit && (qemu_strtou64(limit, NULL, 0, &dgl_trace_limit) ||
+                  dgl_trace_limit > 10000000)) {
+        error_report("DGL_MMIO_TRACE_LIMIT must be 0..10000000");
+        exit(1);
+    }
+    if (!*config) {
+        error_report("DGL_MMIO_TRACE must not be empty");
+        exit(1);
+    }
+    ranges = g_strsplit(config, ",", -1);
+    for (unsigned i = 0; ranges[i]; i++) {
+        g_auto(GStrv) pair = g_strsplit(ranges[i], ":", -1);
+        if (dgl_trace_nr == DGL_TRACE_RANGES || g_strv_length(pair) != 2 ||
+            qemu_strtou64(pair[0], NULL, 0, &dgl_trace_ranges[i].lo) ||
+            qemu_strtou64(pair[1], NULL, 0, &dgl_trace_ranges[i].hi) ||
+            dgl_trace_ranges[i].lo > dgl_trace_ranges[i].hi) {
+            error_report("DGL_MMIO_TRACE requires 1..32 inclusive start:end ranges");
+            exit(1);
+        }
+        dgl_trace_nr++;
+    }
+    atexit(dgl_trace_summary);
+    fprintf(stderr, "DGL_MMIO_CONFIG ranges=%u limit=%"PRIu64
+            " coverage=tcg-cpu-mmio value_order=little\n", dgl_trace_nr, dgl_trace_limit);
+}
+
+void dgl_trace_cpu_mmio(uint64_t addr, uint64_t va, int cpu,
+                        uint64_t value, MemOp op, bool write, MemTxResult result)
+{
+    unsigned size = memop_size(op);
+    bool selected = false;
+    if (g_once_init_enter(&dgl_trace_once)) {
+        dgl_trace_init();
+        g_once_init_leave(&dgl_trace_once, 1);
+    }
+    if (!dgl_trace_nr) {
+        return;
+    }
+    for (unsigned i = 0; i < dgl_trace_nr; i++) {
+        if (addr <= dgl_trace_ranges[i].hi &&
+            (addr >= dgl_trace_ranges[i].lo ||
+             dgl_trace_ranges[i].lo - addr < size)) {
+            selected = true;
+            break;
+        }
+    }
+    if (!selected) {
+        return;
+    }
+    g_mutex_lock(&dgl_trace_lock);
+    dgl_trace_seen++;
+    if (dgl_trace_emitted >= dgl_trace_limit) {
+        if (dgl_trace_seen == dgl_trace_limit + 1) {
+            fprintf(stderr, "DGL_MMIO_SATURATED limit=%"PRIu64
+                    " incomplete=1\n", dgl_trace_limit);
+        }
+        g_mutex_unlock(&dgl_trace_lock);
+        return;
+    }
+    dgl_trace_emitted++;
+    /* Numeric representation of bytes in ascending address order, LE. */
+    if ((op & MO_BSWAP) == MO_BE) {
+        switch (size) {
+        case 2: value = bswap16(value); break;
+        case 4: value = bswap32(value); break;
+        case 8: value = bswap64(value); break;
+        }
+    }
+    if (size < 8) {
+        value &= (1ULL << (size * 8)) - 1;
+    }
+    fprintf(stderr, "DGL_MMIO ns=%"PRIi64" cpu=%d op=%c addr=0x%"PRIx64
+            " va=0x%"PRIx64" size=%u value=0x%"PRIx64" result=%u seq=%"PRIu64"\n",
+            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), cpu,
+            write ? 'W' : 'R', addr, va, size, value, result, dgl_trace_seen);
+    g_mutex_unlock(&dgl_trace_lock);
 }
 
 static void memory_region_set_ops(MemoryRegion *mr,
