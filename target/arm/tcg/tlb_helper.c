@@ -6,6 +6,8 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include "qemu/timer.h"
+#include "qemu/atomic.h"
 #include "cpu.h"
 #include "helper.h"
 #include "accel/tcg/cpu-loop.h"
@@ -347,6 +349,24 @@ void arm_cpu_do_transaction_failed(CPUState *cs, hwaddr physaddr,
 
     /* now we have a real cpu fault */
     cpu_restore_state(cs, retaddr);
+
+    /* Observe the restored faulting PC before any guest exception handler.
+     * This does not restore state an extra time or change fault delivery. */
+    if (g_strcmp0(getenv("DGL_ARM_FAULT_TRACE"), "1") == 0) {
+        static uint64_t fault_count;
+        uint64_t n = qatomic_fetch_inc(&fault_count);
+        if (n < 256) {
+            fprintf(stderr, "DGL_ARM_TXFAULT n=%"PRIu64" ns=%"PRIi64
+                    " cpu=%d pc=0x%"PRIx64" pa=0x%"HWADDR_PRIx
+                    " va=0x%"VADDR_PRIx" op=%c size=%u result=%u\n",
+                    n + 1, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                    cs->cpu_index, (uint64_t)CPU_GET_CLASS(cs)->get_pc(cs), physaddr, addr,
+                    access_type == MMU_DATA_STORE ? 'W' :
+                    access_type == MMU_INST_FETCH ? 'X' : 'R', size, response);
+        } else if (n == 256) {
+            fprintf(stderr, "DGL_ARM_TXFAULT_SATURATED limit=256 incomplete=1\n");
+        }
+    }
 
     fi.ea = arm_extabort_type(response);
     fi.type = ARMFault_SyncExternal;
