@@ -126,7 +126,7 @@ static void imx_gpio_set_all_int_lines(IMXGPIOState *s)
     imx_gpio_update_int(s);
 }
 
-static inline void imx_gpio_set_all_output_lines(IMXGPIOState *s)
+static inline void imx_gpio_set_all_output_lines(IMXGPIOState *s, uint32_t changed)
 {
     int i;
 
@@ -135,6 +135,9 @@ static inline void imx_gpio_set_all_output_lines(IMXGPIOState *s)
          * if the line is set as output, then forward the line
          * level to its user.
          */
+        if (changed & (1u << i)) {
+            qemu_set_irq(s->output_enable[i], extract32(s->gdir, i, 1));
+        }
         if (extract32(s->gdir, i, 1) && s->output[i]) {
             qemu_set_irq(s->output[i], extract32(s->dr, i, 1));
         }
@@ -209,15 +212,19 @@ static void imx_gpio_write(void *opaque, hwaddr offset, uint64_t value,
     trace_imx_gpio_write(DEVICE(s)->canonical_path, imx_gpio_reg_name(offset),
                          value);
 
+    uint32_t changed;
+
     switch (offset) {
     case DR_ADDR:
+        changed = s->dr ^ value;
         s->dr = value;
-        imx_gpio_set_all_output_lines(s);
+        imx_gpio_set_all_output_lines(s, changed);
         break;
 
     case GDIR_ADDR:
+        changed = s->gdir ^ value;
         s->gdir = value;
-        imx_gpio_set_all_output_lines(s);
+        imx_gpio_set_all_output_lines(s, changed);
         imx_gpio_set_all_int_lines(s);
         break;
 
@@ -267,8 +274,18 @@ static const MemoryRegionOps imx_gpio_ops = {
     .endianness = DEVICE_NATIVE_ENDIAN,
 };
 
+static int imx_gpio_post_load(void *opaque, int version_id)
+{
+    IMXGPIOState *s = opaque;
+
+    imx_gpio_set_all_output_lines(s, UINT32_MAX);
+    imx_gpio_update_int(s);
+    return 0;
+}
+
 static const VMStateDescription vmstate_imx_gpio = {
     .name = TYPE_IMX_GPIO,
+    .post_load = imx_gpio_post_load,
     .version_id = 1,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
@@ -302,7 +319,7 @@ static void imx_gpio_reset(DeviceState *dev)
     s->isr      = 0;
     s->edge_sel = 0;
 
-    imx_gpio_set_all_output_lines(s);
+    imx_gpio_set_all_output_lines(s, UINT32_MAX);
     imx_gpio_update_int(s);
 }
 
@@ -315,6 +332,8 @@ static void imx_gpio_realize(DeviceState *dev, Error **errp)
 
     qdev_init_gpio_in(DEVICE(s), imx_gpio_set, IMX_GPIO_PIN_COUNT);
     qdev_init_gpio_out(DEVICE(s), s->output, IMX_GPIO_PIN_COUNT);
+    qdev_init_gpio_out_named(DEVICE(s), s->output_enable, "output-enable",
+                             IMX_GPIO_PIN_COUNT);
 
     sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq[0]);
     sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq[1]);

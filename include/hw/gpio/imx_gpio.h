@@ -59,6 +59,7 @@ struct IMXGPIOState {
 
     qemu_irq irq[2];
     qemu_irq output[IMX_GPIO_PIN_COUNT];
+    qemu_irq output_enable[IMX_GPIO_PIN_COUNT];
 };
 
 #endif /* IMX_GPIO_H */
