@@ -796,6 +796,21 @@
   'if': 'CONFIG_POSIX' }
 
 ##
+# @MemoryBackendDglShmProperties:
+#
+# Properties for memory-backend-dgl-shm objects (EmbedRunner, see
+# hw/embedrunner/dgl-shm-backend.c).
+#
+# @name: name of an existing shared memory object created by the
+#     EmbedRunner core
+#
+# Since: 11.1
+##
+{ 'struct': 'MemoryBackendDglShmProperties',
+  'base': 'MemoryBackendProperties',
+  'data': { 'name': 'str' } }
+
+##
 # @MemoryBackendEpcProperties:
 #
 # Properties for memory-backend-epc objects.
@@ -1288,6 +1303,7 @@
     'iommufd',
     'iothread',
     'main-loop',
+    'memory-backend-dgl-shm',
     { 'name': 'memory-backend-epc',
       'if': 'CONFIG_LINUX' },
     'memory-backend-file',
@@ -1368,6 +1384,7 @@
       'iommufd':                    'IOMMUFDProperties',
       'iothread':                   'IothreadProperties',
       'main-loop':                  'MainLoopProperties',
+      'memory-backend-dgl-shm':     'MemoryBackendDglShmProperties',
       'memory-backend-epc':         { 'type': 'MemoryBackendEpcProperties',
                                       'if': 'CONFIG_LINUX' },
       'memory-backend-file':        'MemoryBackendFileProperties',
