@@ -1,0 +1,36 @@
+EmbedRunner QEMU engine
+========================
+
+This downstream branch starts at upstream QEMU ``v11.1.3``. Its first
+18 commits import the product's QEMU patches and bridge from EmbedRunner
+revision ``00806093b498170f27c751d810637750bba06081``. The original filenames
+are recorded in the commit messages. Engine development takes place on the
+``embedrunner/v11.1.3`` branch. The fork's ``master`` follows upstream QEMU.
+
+Build
+-----
+
+Check out EmbedRunner SDK at the commit in ``hw/embedrunner/SDK_REVISION``.
+The engine build verifies the tracked C header against that revision and
+links the static library built from the same checkout. The i.MX6Q reset ROM
+is compiled locally from ``firmware/imx6q-disk`` using Clang and LLD.
+
+::
+
+    EMRUN_SDK_DIR=/path/to/embedrunner-sdk scripts/build-embedrunner.sh
+
+The default binary is ``build/qemu-build/qemu-system-aarch64``. Set
+``DGL_QEMU_BUILD_DIR`` for another output directory or ``DGL_QEMU_TARGETS``
+for another target list. QEMU's usual host build dependencies also apply.
+
+Engine tests are in ``tests/embedrunner``. See ``tests/embedrunner/README.md``
+for the product fixtures used by the Linux and WFI integration tests.
+
+Licenses
+--------
+
+EmbedRunner's QEMU bridge code and changes follow the GPL-2.0-or-later terms
+of this QEMU tree. The vendored ``hw/embedrunner/dgl_link.h`` and the SDK
+static library use the MIT option of their MIT OR Apache-2.0 license when
+linked into QEMU. The header and reset ROM use the MIT and Apache-2.0
+license texts included in ``firmware/imx6q-disk``.
