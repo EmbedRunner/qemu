@@ -155,6 +155,14 @@ static bool arm_cpu_has_work(CPUState *cs)
     }
 
     /*
+     * EmbedRunner (DGL-160.7, D-130): an M-profile CPU in Lockup leaves it
+     * only by reset (arm_cpu_reset_hold() sets the halt reason back).
+     */
+    if (cpu->env.halt_reason == HALT_LOCKUP) {
+        return false;
+    }
+
+    /*
      * A wake-up event should only wake us if we are halted on a WFE
      */
     if (cpu->env.halt_reason == HALT_WFE && cpu->env.event_register) {

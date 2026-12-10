@@ -234,7 +234,9 @@ typedef enum {
     NOT_HALTED = 0,
     HALT_PSCI,
     HALT_WFI,
-    HALT_WFE
+    HALT_WFE,
+    /* M-profile Lockup: halted until reset (EmbedRunner DGL-160.7, D-130) */
+    HALT_LOCKUP
 } ARMHaltReason;
 
 typedef struct CPUArchState {

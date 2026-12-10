@@ -847,6 +847,11 @@ static void v7m_exception_taken(ARMCPU *cpu, uint32_t lr, bool dotailchain,
     int exc;
     bool push_failed = false;
 
+    if (env->halt_reason == HALT_LOCKUP) {
+        /* EmbedRunner (DGL-160.7): the NVIC locked this CPU up; take nothing. */
+        return;
+    }
+
     armv7m_nvic_get_pending_irq_info(env->nvic, &exc, &targets_secure);
     qemu_log_mask(CPU_LOG_INT, "...taking pending %s exception %d\n",
                   targets_secure ? "secure" : "nonsecure", exc);
@@ -2409,6 +2414,11 @@ void arm_v7m_cpu_do_interrupt(CPUState *cs)
     default:
         cpu_abort(cs, "Unhandled exception 0x%x\n", cs->exception_index);
         return; /* Never happens.  Keep compiler happy.  */
+    }
+
+    if (env->halt_reason == HALT_LOCKUP) {
+        /* EmbedRunner (DGL-160.7): pending it locked the CPU up; no stacking. */
+        return;
     }
 
     if (arm_feature(env, ARM_FEATURE_V8)) {

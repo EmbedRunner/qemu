@@ -451,6 +451,23 @@ int armv7m_nvic_raw_execution_priority(NVICState *s)
     return s->exception_prio;
 }
 
+/*
+ * EmbedRunner (DGL-160.7, D-130): enter Lockup. Upstream ends the whole
+ * process with cpu_abort(); on hardware only the locked-up core stops while
+ * the other cores and the system keep running. The CPU is halted with
+ * HALT_LOCKUP, which arm_cpu_has_work() never leaves: only a reset does.
+ * Nothing is pended; the exception entry in m_helper.c sees HALT_LOCKUP
+ * and stops. The caller logs the cause as a guest error, once: the halted
+ * CPU cannot lock up again until it is reset.
+ */
+static void nvic_lockup(NVICState *s)
+{
+    CPUState *cs = CPU(s->cpu);
+
+    s->cpu->env.halt_reason = HALT_LOCKUP;
+    cpu_interrupt(cs, CPU_INTERRUPT_HALT);
+}
+
 /* caller must call nvic_irq_update() after this.
  * secure indicates the bank to use for banked exceptions (we assert if
  * we are passed secure=true for a non-banked exception).
@@ -602,10 +619,13 @@ static void do_armv7m_nvic_set_pending(void *opaque, int irq, bool secure,
              * which saves having to have an extra argument is_terminal
              * that we'd only use in one place.
              */
-            cpu_abort(CPU(s->cpu),
-                      "Lockup: can't take terminal derived exception "
-                      "(original exception priority %d)\n",
-                      s->vectpending_prio);
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "Lockup: CPU %d can't take terminal derived "
+                          "exception (original exception priority %d); "
+                          "halted until reset\n",
+                          CPU(s->cpu)->cpu_index, s->vectpending_prio);
+            nvic_lockup(s);
+            return;
         }
         /* We now continue with the same code as for a normal pending
          * exception, which will cause us to pend the derived exception.
@@ -665,12 +685,15 @@ static void do_armv7m_nvic_set_pending(void *opaque, int irq, bool secure,
             if (running <= vec->prio) {
                 /* We want to escalate to HardFault but we can't take the
                  * synchronous HardFault at this point either. This is a
-                 * Lockup condition due to a guest bug. We don't model
-                 * Lockup, so report via cpu_abort() instead.
+                 * Lockup condition due to a guest bug (EmbedRunner models
+                 * it, see nvic_lockup()).
                  */
-                cpu_abort(CPU(s->cpu),
-                          "Lockup: can't escalate %d to HardFault "
-                          "(current priority %d)\n", irq, running);
+                qemu_log_mask(LOG_GUEST_ERROR,
+                              "Lockup: CPU %d can't escalate %d to HardFault "
+                              "(current priority %d); halted until reset\n",
+                              CPU(s->cpu)->cpu_index, irq, running);
+                nvic_lockup(s);
+                return;
             }
 
             /* HF may be banked but there is only one shared HFSR */
