@@ -1701,7 +1701,11 @@ static void net_vm_change_state_handler(void *opaque, bool running,
             if (nc->peer && qemu_can_send_packet(nc)) {
                 qemu_flush_queued_packets(nc->peer);
             }
-        } else {
+        } else if (nc->info->type != NET_CLIENT_DRIVER_DGL_ISOLATED &&
+                   (!nc->peer ||
+                    nc->peer->info->type != NET_CLIENT_DRIVER_DGL_ISOLATED)) {
+            /* The isolated peer's migration checks both queues. Empty or
+             * discard the queues of other backends as usual. */
             /* Complete all queued packets, to guarantee we don't modify
              * state later when VM is not running.
              */

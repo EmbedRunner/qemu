@@ -59,7 +59,10 @@ void qmp_stop(Error **errp)
     if (runstate_check(RUN_STATE_INMIGRATE)) {
         autostart = 0;
     } else {
-        vm_stop(RUN_STATE_PAUSED);
+        int ret = vm_stop(RUN_STATE_PAUSED);
+        if (ret < 0) {
+            error_setg_errno(errp, -ret, "Could not flush block devices");
+        }
     }
 }
 

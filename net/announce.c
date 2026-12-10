@@ -140,6 +140,12 @@ static void qemu_announce_self_iter(NICState *nic, void *opaque)
     int len;
     bool skip;
 
+    /* The isolated peer replays its packet stream from virtual time. */
+    if (nic->ncs->peer &&
+        nic->ncs->peer->info->type == NET_CLIENT_DRIVER_DGL_ISOLATED) {
+        return;
+    }
+
     if (timer->params.has_interfaces) {
         strList *entry = timer->params.interfaces;
         /* Skip unless we find our name in the requested list */
