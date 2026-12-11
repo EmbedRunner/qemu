@@ -244,6 +244,7 @@ static void dgl_grant_cb(void *opaque)
         s->grant_pending = true;
         return;
     }
+    dgl_ethernet_seal(s);
     s->granted = false;
     rc = dgl_link_quantum_done(s->link, dgl_current_cpu(), now, dgl_apply_sync, s);
     if (rc != DGL_OK) {
@@ -258,6 +259,8 @@ static void dgl_grant_cb(void *opaque)
          * every expired timer), so ask again when the vCPUs are restarted.
          */
         s->grant_pending = true;
+    } else {
+        dgl_ethernet_advance(s, now);
     }
 }
 
@@ -725,6 +728,9 @@ void dgl_node_open_link(DglNodeMachineState *s)
         /* The first boundary is virtual time 0: no instruction runs before a grant. */
         s->grant_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dgl_grant_cb, s);
         timer_mod(s->grant_timer, dgl_now_ns());
+    }
+    if (s->ethernet && !s->grant_timer) {
+        dgl_desc_fail("the Ethernet prototype requires the lockstep barrier");
     }
     qemu_thread_create(&s->event_thread, "dgl-events", dgl_event_thread, s,
                        QEMU_THREAD_DETACHED);

@@ -425,7 +425,17 @@ void dgl_imx6_build(DglNodeMachineState *s, MachineState *machine,
             OBJECT(dgl_imx6_can_bus(OBJECT(machine), name)), &error_fatal);
     }
     object_property_set_bool(OBJECT(&soc->eth), "strict-irq-routing", true, &error_fatal);
-    if (qdict_haskey(desc, "network")) {
+    const char *cable_mac = NULL;
+    NetClientState *cable = dgl_ethernet_create(s, &cable_mac);
+    if (cable) {
+        if (qdict_haskey(desc, "network")) {
+            dgl_desc_fail("Ethernet prototype conflicts with "
+                          "isolated-network");
+        }
+        qdev_prop_set_netdev(DEVICE(&soc->eth), "netdev", cable);
+        object_property_set_str(OBJECT(&soc->eth), "mac", cable_mac,
+                                &error_fatal);
+    } else if (qdict_haskey(desc, "network")) {
         QDict *network = dgl_desc_dict(desc, "network", "description");
         NetClientState *peer = dgl_isolated_peer_create(OBJECT(machine), network, s->node_name);
         qdev_prop_set_netdev(DEVICE(&soc->eth), "netdev", peer);

@@ -60,6 +60,7 @@ struct DglNodeMachineState {
     Clock *refclk;
 
     DglLink *link;
+    struct DglEthernetCable *ethernet;
     QemuThread event_thread;
     bool stopping;
     bool coherency_failed;        /* suppress later effects after invalidation failure */
@@ -117,6 +118,9 @@ void dgl_run_input(void *opaque, int n, int level);
 void dgl_machine_reset(MachineState *machine, ResetType type);
 void dgl_node_init_tables(DglNodeMachineState *s);
 void dgl_node_open_link(DglNodeMachineState *s);
+NetClientState *dgl_ethernet_create(DglNodeMachineState *s, const char **mac);
+void dgl_ethernet_seal(DglNodeMachineState *s);
+void dgl_ethernet_advance(DglNodeMachineState *s, uint64_t now);
 void dgl_build(DglNodeMachineState *s, MachineState *machine, QDict *desc);
 void dgl_diagnostic_mmio_init(MachineState *machine);
 void dgl_imx6_build(DglNodeMachineState *s, MachineState *machine, QDict *desc, QDict *boot);

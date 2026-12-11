@@ -24,7 +24,10 @@ else
 endif
 
 arm_common_ss.add(when: 'CONFIG_DGL_NODE',
-                  if_true: [files('dgl-node.c', 'dgl-node-build.c', 'dgl-node-run.c', 'dgl-node-a.c', 'dgl-uart.c', 'dgl-snapshot.c', 'dgl-debug.c'), dgl_link_src, dgl_link])
+                  if_true: [files('dgl-node.c', 'dgl-node-build.c', 'dgl-node-run.c',
+                                  'dgl-ethernet-prototype.c', 'dgl-node-a.c',
+                                  'dgl-uart.c', 'dgl-snapshot.c', 'dgl-debug.c'),
+                            dgl_link_src, dgl_link])
 
 # Shared guest RAM backend (memory-backend-dgl-shm, D-40). Target-independent;
 # rt provides shm_open on older glibc.
