@@ -19,6 +19,7 @@ product_dir = os.environ.get("EMRUN_PRODUCT_DIR")
 if not product_dir:
     raise SystemExit("Set EMRUN_PRODUCT_DIR to the EmbedRunner product checkout.")
 PRODUCT = Path(product_dir).resolve()
+CATALOG = Path(os.environ.get("EMRUN_CATALOG_ROOT", PRODUCT)).resolve()
 sys.path.insert(0, str(PRODUCT))
 from scripts.imx6q_probe.fdt import Tree  # noqa: E402
 
@@ -113,7 +114,7 @@ def build_fixture(runtime, package, alpine):
     (overlay / "pattern").write_bytes(bytes(range(256)) * 8)
     (overlay / "erased").write_bytes(b"\xff" * 2048)
     initrd = runtime / "initramfs.gz"
-    subprocess.run([sys.executable, "-I", str(PRODUCT / "gateway/mkinitramfs.py"),
+    subprocess.run([sys.executable, "-I", str(CATALOG / "device-tests/tools/mkinitramfs.py"),
                     str(alpine), str(overlay), str(initrd)], check=True, timeout=60)
     return kernel, dtb, initrd
 

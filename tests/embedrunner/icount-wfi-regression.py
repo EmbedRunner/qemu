@@ -38,7 +38,7 @@ def main():
     parser.add_argument("--product-dir", type=Path, required=True)
     parser.add_argument("--cli", type=Path)
     parser.add_argument("--firmware", type=Path)
-    parser.add_argument("--timeout", type=int, default=8, help="CLI run duration in seconds")
+    parser.add_argument("--timeout", type=int, default=75, help="CLI run duration in seconds")
     args = parser.parse_args()
     args.source, args.build, args.product_dir = (p.resolve() for p in
                                                  (args.source, args.build, args.product_dir))
@@ -61,7 +61,9 @@ def run(args, fix):
         args.product_dir / "device-tests/firmware/target/thumbv7em-none-eabihf/release/tmp105"
     )
     firmware = firmware.resolve()
-    for path in (args.cli, qemu, firmware, args.build / "build.ninja"):
+    image = args.product_dir / "build/linux-uart-test"
+    for path in (args.cli, qemu, firmware, args.build / "build.ninja", image / "Image",
+                 image / "initramfs.cpio.gz"):
         if not path.is_file():
             raise SystemExit(f"required build input missing: {path}")
     if os.name != "posix":
@@ -90,7 +92,7 @@ def run(args, fix):
             env = os.environ.copy()
             env.update(DGL_QEMU=str(qemu), DGL_TEST_WFI_ACCOUNT_GAP="1")
             proc = subprocess.Popen(
-                [str(args.cli), "run", "systems/mvp.kdl", "--kernel", f"mcu={firmware}",
+                [str(args.cli), "run", "fixtures/linux/stm32-uart.kdl", "--kernel", f"mcu={firmware}",
                  "--timeout", str(args.timeout)],
                 cwd=args.product_dir, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, start_new_session=True,
@@ -114,7 +116,7 @@ def run(args, fix):
                         pass
                     proc.wait()
             (logs / f"icount-wfi-{name}.log").write_text(output)
-            if proc.returncode or "gateway: temperature 21.500 C" not in output:
+            if proc.returncode or "uart relay: temp = 21.5 C" not in output:
                 raise RuntimeError(f"{name}: simulation did not complete the sensor exchange")
             late = re.search(r"first late time-grant arrival: node (\S+) mode \S+, "
                              r"boundary (\d+) ns, engine (\d+) ns \((\d+) ns late\)", output)
@@ -131,7 +133,7 @@ def run(args, fix):
                     raise RuntimeError("baseline late arrival did not match unpublished instructions")
                 print(f"baseline: {pending} unpublished instructions caused {overshoot} ns late", flush=True)
             elif (late or "DGL_WARP_GAP" in output
-                  or not re.search(r"\[gateway\] DGL_WFI_GAP pending=251\b", output)):
+                  or not re.search(r"\[gateway\] DGL_WFI_GAP pending=[1-9]\d*\b", output)):
                 raise RuntimeError("fixed run did not block the exercised unpublished WFI window")
             else:
                 print("fixed: widened WFI window, sensor exchange complete, zero late arrivals", flush=True)

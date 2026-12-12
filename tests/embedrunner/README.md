@@ -14,12 +14,16 @@ The reset ROM tests and fixture build modes are described in the
 ## WFI instruction-accounting regression
 
 `icount-wfi-regression.py` is a local integration check for DGL-92. It needs the
-normal CLI, TMP105 firmware, gateway image and production QEMU build. Run it with
+normal CLI, TMP105 firmware, catalog PL011 image and production QEMU build. Run it with
 exclusive access to the QEMU source/build directories; no other simulation or
 build may use that QEMU binary during the check.
 
 ```sh
-python3 tests/embedrunner/icount-wfi-regression.py --product-dir /path/to/EmbedRunner
+cargo bootstrap dev-env bash -c '
+    python3 "$EMRUN_QEMU_TESTS/icount-wfi-regression.py" \
+        --build "$DGL_QEMU_BUILD_DIR" --product-dir "$EMRUN_PRODUCT_WORKSPACE" \
+        --cli "$EMRUN_PRODUCT_TARGET_DIR/debug/embedrunner"
+'
 ```
 
 The test-only patch widens two existing windows: after a WFI has set `halted` but
