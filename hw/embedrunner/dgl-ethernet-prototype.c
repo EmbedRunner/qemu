@@ -5,6 +5,7 @@
 #include "qemu/osdep.h"
 #include "dgl-node.h"
 #include "net/net.h"
+#include "hw/net/imx_fec.h"
 
 #ifdef CONFIG_POSIX
 #include <sys/mman.h>
@@ -198,24 +199,24 @@ static bool cable_deliver(DglEthernetCable *cable, const CableFrame *frame,
                           uint64_t now)
 {
     CableStats *stats = &cable->memory->stats[cable->side];
-    ssize_t delivered;
     uint64_t latency;
+    NetClientState *peer = cable->nc.peer;
+    IMXFecRx result;
 
-    if (!cable->nc.peer || cable->nc.link_down) {
+    if (!peer || cable->nc.link_down || peer->link_down) {
         stats->busy++;
         cable_trace_rx(cable, CABLE_TRACE_FEC_UNAVAILABLE, frame, now);
         return true;
     }
-    if (!qemu_can_send_packet(&cable->nc)) {
+    if (now < frame->sent_ns) {
+        /* Use only the bounded FIFO when the sender ran past its grant. */
         return false;
     }
-    delivered = qemu_send_packet(&cable->nc, frame->bytes, frame->len);
-    if (delivered == 0) {
-        /* Only the cable FIFO may retain frames between grants. */
-        qemu_purge_queued_packets(&cable->nc);
+    result = imx_fec_receive_checked(peer, frame->bytes, frame->len);
+    if (result == IMX_FEC_RX_RETRY) {
         return false;
     }
-    if (delivered < 0) {
+    if (result == IMX_FEC_RX_DISCARD) {
         stats->busy++;
         cable_trace_rx(cable, CABLE_TRACE_FEC_UNAVAILABLE, frame, now);
         return true;
@@ -223,13 +224,9 @@ static bool cable_deliver(DglEthernetCable *cable, const CableFrame *frame,
     cable_trace_rx(cable, CABLE_TRACE_RX, frame, now);
     stats->rx++;
     stats->rx_bytes += frame->len;
-    if (now < frame->sent_ns) {
-        stats->clock_skew++;
-        return true;
-    }
     latency = now - frame->sent_ns;
     stats->latency_sum += latency;
-    if (stats->rx - stats->clock_skew == 1 || latency < stats->latency_min) {
+    if (stats->rx == 1 || latency < stats->latency_min) {
         stats->latency_min = latency;
     }
     stats->latency_max = MAX(stats->latency_max, latency);

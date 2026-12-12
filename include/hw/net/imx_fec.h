@@ -35,6 +35,16 @@ OBJECT_DECLARE_SIMPLE_TYPE(IMXFECState, IMX_FEC)
 #include "hw/core/irq.h"
 #include "net/net.h"
 
+/* Direct cable only. RETRY guarantees no DMA or descriptor mutation. */
+typedef enum IMXFecRx {
+    IMX_FEC_RX_ACCEPTED,
+    IMX_FEC_RX_RETRY,
+    IMX_FEC_RX_DISCARD,
+} IMXFecRx;
+
+IMXFecRx imx_fec_receive_checked(NetClientState *nc, const uint8_t *buf,
+                                 size_t len);
+
 #define ENET_EIR               1
 #define ENET_EIMR              2
 #define ENET_RDAR              4
