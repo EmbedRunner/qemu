@@ -154,7 +154,8 @@ static ssize_t cable_transmit(NetClientState *nc, const uint8_t *buf,
     if (len < 14 || len > FRAME_BYTES || !cable->opened || cable->sealed) {
         stats->invalid++;
         cable_trace(cable, CABLE_TRACE_INVALID_TX, now, stats->tx, buf, len);
-        return len;
+        /* Returning zero would disable further receives on this queue. */
+        return len ? (ssize_t)len : -EINVAL;
     }
     if (cable->count == cable->slots) {
         stats->full++;
