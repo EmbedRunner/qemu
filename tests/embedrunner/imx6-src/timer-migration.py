@@ -14,11 +14,13 @@ ROOT, connect = helpers['ROOT'], helpers['connect']
 
 
 class Engine:
-    def __init__(self, stack, binary, board, work, name, incoming=False):
+    def __init__(self, stack, binary, board, work, name, incoming=False,
+                 serial='none'):
         self.log = work / (name + '.log')
         output = stack.enter_context(self.log.open('wb'))
         args = [binary, '-M', board, '-accel', 'qtest', '-display', 'none',
-                '-serial', 'none', '-nic', 'none', '-nodefaults', '-audio', 'driver=none',
+                '-serial', serial, '-nic', 'none', '-nodefaults',
+                '-audio', 'driver=none',
                 '-qtest', f'unix:{work / name}.qt,server=on,wait=off',
                 '-qmp', f'unix:{work / name}.qmp,server=on,wait=off']
         if incoming:

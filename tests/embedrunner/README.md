@@ -11,6 +11,13 @@ those tests and the SATA register test. Output logs stay under this tree's `buil
 The reset ROM tests and fixture build modes are described in the
 [i.MX6Q firmware guide](../../firmware/imx6q-disk/README.md).
 
+## STM32 USART migration
+
+Run `python3 tests/embedrunner/stm32-usart-migration.py` from the engine
+checkout. It sends a byte over USART1 on a Netduino Plus 2, migrates before
+the guest can read it, then checks the configuration, pending receive data
+and interrupt at the destination.
+
 ## WFI instruction-accounting regression
 
 `icount-wfi-regression.py` is a local integration check for DGL-92. It needs the

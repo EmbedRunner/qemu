@@ -27,6 +27,7 @@
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
+#include "migration/vmstate.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 
@@ -220,6 +221,29 @@ static void stm32f2xx_usart_realize(DeviceState *dev, Error **errp)
                              s, NULL, true);
 }
 
+static int stm32f2xx_usart_post_load(void *opaque, int version_id)
+{
+    stm32f2xx_update_irq(opaque);
+    return 0;
+}
+
+static const VMStateDescription vmstate_stm32f2xx_usart = {
+    .name = TYPE_STM32F2XX_USART,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = stm32f2xx_usart_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(usart_sr, STM32F2XXUsartState),
+        VMSTATE_UINT32(usart_dr, STM32F2XXUsartState),
+        VMSTATE_UINT32(usart_brr, STM32F2XXUsartState),
+        VMSTATE_UINT32(usart_cr1, STM32F2XXUsartState),
+        VMSTATE_UINT32(usart_cr2, STM32F2XXUsartState),
+        VMSTATE_UINT32(usart_cr3, STM32F2XXUsartState),
+        VMSTATE_UINT32(usart_gtpr, STM32F2XXUsartState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void stm32f2xx_usart_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
@@ -227,6 +251,7 @@ static void stm32f2xx_usart_class_init(ObjectClass *klass, const void *data)
     device_class_set_legacy_reset(dc, stm32f2xx_usart_reset);
     device_class_set_props(dc, stm32f2xx_usart_properties);
     dc->realize = stm32f2xx_usart_realize;
+    dc->vmsd = &vmstate_stm32f2xx_usart;
 }
 
 static const TypeInfo stm32f2xx_usart_info = {
