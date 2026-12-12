@@ -46,7 +46,7 @@
 
 
 #define DGL_DESC_FORMAT "digilator-node"
-#define DGL_DESC_VERSION 3
+#define DGL_DESC_VERSION 4
 #define DGL_ARENA_ALIGN (64 * KiB)
 
 /* ---- Building the node ---------------------------------------------------- */
@@ -626,7 +626,11 @@ void dgl_build(DglNodeMachineState *s, MachineState *machine, QDict *desc)
                       " (this QEMU reads \"%s\" versions 1 to %d)",
                       format, version, DGL_DESC_FORMAT, DGL_DESC_VERSION);
     }
-    if (version == 3) {
+    if (version == 4) {
+        if (!soc || strcmp(soc, "imx6q")) {
+            dgl_desc_fail("v4 requires an i.MX6Q aggregate");
+        }
+    } else if (version == 3) {
         if (!soc || strcmp(soc, "imx6q") ||
             !qdict_haskey(desc, "ethernet") ||
             qdict_haskey(desc, "network")) {

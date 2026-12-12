@@ -289,7 +289,14 @@ static void imx_serial_write(void *opaque, hwaddr offset,
         if (s->ucr2 & UCR2_TXEN) {
             /* XXX this blocks entire thread. Rewrite to use
              * qemu_chr_fe_write and background I/O callbacks */
-            qemu_chr_fe_write_all(&s->chr, &ch, 1);
+            /* The machine models the DCE footprint. UFCR.DCEDTE
+             * swaps directions and must not reach a DCE attachment. */
+            if (!s->pad_active || (!(s->ufcr & BIT(6)) &&
+                                   s->pad_active(s->pad_opaque, false))) {
+                qemu_chr_fe_write_all(&s->chr, &ch, 1);
+            } else if (s->pad_event) {
+                s->pad_event(s->pad_opaque, false, false, &ch, 1);
+            }
             s->usr1 &= ~USR1_TRDY;
             s->usr2 &= ~USR2_TXDC;
             imx_update(s);
@@ -384,10 +391,21 @@ static void imx_serial_write(void *opaque, hwaddr offset,
     }
 }
 
+static bool imx_rx_live(IMXSerialState *s)
+{
+    return !s->pad_active ||
+           ((s->ucr2 & UCR2_RXEN) && !(s->ufcr & BIT(6)) &&
+            s->pad_active(s->pad_opaque, true));
+}
+
 static int imx_can_receive(void *opaque)
 {
     IMXSerialState *s = (IMXSerialState *)opaque;
 
+    if (!imx_rx_live(s)) {
+        /* Consume and discard bytes arriving on a disconnected wire. */
+        return FIFO_SIZE;
+    }
     return s->ucr2 & UCR2_RXEN ? fifo32_num_free(&s->rx_fifo) : 0;
 }
 
@@ -418,16 +436,25 @@ static void imx_receive(void *opaque, const uint8_t *buf, int size)
 {
     IMXSerialState *s = (IMXSerialState *)opaque;
 
+    if (!imx_rx_live(s)) {
+        if (s->pad_event) {
+            s->pad_event(s->pad_opaque, true, false, buf, size);
+        }
+        return;
+    }
     s->usr2 |= USR2_WAKE;
 
     for (int i = 0; i < size; i++) {
         imx_put_data(opaque, buf[i]);
     }
+    if (s->pad_event) {
+        s->pad_event(s->pad_opaque, true, true, buf, size);
+    }
 }
 
 static void imx_event(void *opaque, QEMUChrEvent event)
 {
-    if (event == CHR_EVENT_BREAK) {
+    if (event == CHR_EVENT_BREAK && imx_rx_live(opaque)) {
         imx_put_data(opaque, URXD_BRK | URXD_FRMERR | URXD_ERR);
     }
 }

@@ -123,6 +123,11 @@ struct IMXSerialState {
 
     qemu_irq irq;
     CharFrontend chr;
+    /* Optional machine wiring, independent of the selected chardev. */
+    bool (*pad_active)(void *opaque, bool rx);
+    void (*pad_event)(void *opaque, bool rx, bool delivered,
+                      const uint8_t *bytes, size_t count);
+    void *pad_opaque;
 };
 
 #endif

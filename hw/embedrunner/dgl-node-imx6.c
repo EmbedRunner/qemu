@@ -1,5 +1,6 @@
 /* i.MX6 aggregate construction. SPDX-License-Identifier: GPL-2.0-or-later */
 #include "qemu/osdep.h"
+#include "qobject/qstring.h"
 #include "qemu/units.h"
 #include "qemu/error-report.h"
 #include "hw/arm/fsl-imx6.h"
@@ -162,10 +163,10 @@ static void dgl_imx6_attach_blocks(FslIMX6State *soc, MachineState *machine, QLi
 /*
  * I2C crossings (DGL-105.4): every crossing is an I2C slot's connection to a
  * native target, served by one dgl-i2c-bridge per slot. table[bus][addr] gets
- * the crossing id + 1, so addresses are checked for duplicates. Validated
+ * the crossing descriptor, so addresses are checked for duplicates. Validated
  * before the SoC exists.
  */
-static bool dgl_imx6_i2c_crossings(QList *crossings, uint32_t table[][128])
+static bool dgl_imx6_i2c_crossings(QList *crossings, QDict *table[][128])
 {
     static const char *slots[] = { "i2c1", "i2c2" };
     const QListEntry *e;
@@ -201,15 +202,59 @@ static bool dgl_imx6_i2c_crossings(QList *crossings, uint32_t table[][128])
         if (table[bus][addr]) {
             dgl_desc_fail("imx6q: %s: %s address %#x is used twice", what, slot, addr);
         }
-        table[bus][addr] = id + 1;
+        table[bus][addr] = c;
         any = true;
     }
     return any;
 }
 
+/* Only an explicit test fixture can attach an unpinned UART or I2C bus.
+ * Reject old logical crossings, even in a hand-written descriptor. */
+static bool dgl_imx6_synthetic(QDict *desc, const char *name)
+{
+    const QListEntry *e;
+
+    if (!qdict_haskey(desc, "synthetic_slots")) {
+        return false;
+    }
+    QLIST_FOREACH_ENTRY(dgl_desc_list(desc, "synthetic_slots", "description"), e) {
+        QString *item = qobject_to(QString, qlist_entry_obj(e));
+
+        if (!item) {
+            dgl_desc_fail("imx6q: expected synthetic slot name");
+        }
+        if (!strcmp(qstring_get_str(item), name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void dgl_imx6_validate_pads(QDict *desc)
+{
+    const QListEntry *e;
+    uint32_t version = dgl_desc_u32(desc, "version", "description");
+
+    QLIST_FOREACH_ENTRY(dgl_desc_list(desc, "crossings", "description"), e) {
+        QDict *c = dgl_desc_entry(e, "crossings");
+        const char *slot = dgl_desc_str(c, "slot", "crossing");
+        bool pads = qdict_haskey(c, "pads");
+
+        if (pads == dgl_imx6_synthetic(desc, slot) || (pads && version < 4)) {
+            dgl_desc_fail("imx6q: %s requires physical pads in a v4 descriptor "
+                          "or an explicit synthetic slot", slot);
+        }
+    }
+}
+
+static bool dgl_imx6_unwired(void *opaque, bool rx)
+{
+    return false;
+}
+
 /* The aggregate's declared UART slots reuse the ordinary link chardevs. */
 static void dgl_imx6_uart_crossings(DglNodeMachineState *s, FslIMX6State *soc,
-                                   QList *crossings)
+                                   QList *crossings, DeviceState *pinctrl)
 {
     const QListEntry *e;
     bool used[FSL_IMX6_NUM_UARTS] = { false };
@@ -240,6 +285,12 @@ static void dgl_imx6_uart_crossings(DglNodeMachineState *s, FslIMX6State *soc,
             dgl_desc_fail("imx6q: %s: invalid or duplicate UART slot %s", what, slot);
         }
         used[port] = true;
+        soc->uart[port].pad_opaque = dgl_imx6_pads(s, pinctrl, c, false);
+        soc->uart[port].pad_active = soc->uart[port].pad_opaque ?
+                                    dgl_uart_pad_live : NULL;
+        if (soc->uart[port].pad_opaque) {
+            soc->uart[port].pad_event = dgl_uart_pad_event;
+        }
         if (!qemu_chr_find(name)) {
             dgl_uart_create(s, name, id);
         }
@@ -341,7 +392,7 @@ void dgl_imx6_build(DglNodeMachineState *s, MachineState *machine,
     bool disk = !strcmp(kind, "imx6-disk");
     const char *psci = dgl_desc_opt_str(boot, "psci", "boot");
     const char *empty[] = { "cpus", "devices", "proxy_regions", "wires" };
-    uint32_t i2c[2][128] = { { 0 } };
+    QDict *i2c[2][128] = { { 0 } };
     bool bridged;
 
     if (disk) {
@@ -367,6 +418,7 @@ void dgl_imx6_build(DglNodeMachineState *s, MachineState *machine,
             dgl_desc_fail("imx6q: %s must be empty; SoC attachments are not supported yet", empty[i]);
         }
     }
+    dgl_imx6_validate_pads(desc);
     bridged = dgl_imx6_i2c_crossings(dgl_desc_list(desc, "crossings", "description"), i2c);
     if (blocks) {
         dgl_imx6_validate_blocks(blocks);
@@ -442,7 +494,16 @@ void dgl_imx6_build(DglNodeMachineState *s, MachineState *machine,
         object_property_set_str(OBJECT(&soc->eth), "mac",
                                 dgl_desc_str(network, "mac", "network"), &error_fatal);
     }
-    dgl_imx6_uart_crossings(s, soc, dgl_desc_list(desc, "crossings", "description"));
+    /* FSL_IMX6 otherwise falls back to serial_hd(i), which can bypass
+     * board wiring via command line -serial even on an undeclared UART. */
+    for (unsigned i = 0; i < FSL_IMX6_NUM_UARTS; i++) {
+        if (i || !dgl_imx6_synthetic(desc, "uart1")) {
+            soc->uart[i].pad_active = dgl_imx6_unwired;
+        }
+    }
+    iomuxc_pinctrl = qdev_new("dgl-imx6-pinctrl");
+    dgl_imx6_uart_crossings(s, soc, dgl_desc_list(desc, "crossings", "description"),
+                            iomuxc_pinctrl);
     qdev_realize_and_unref(dev, NULL, &error_fatal);
     dgl_imx6_gpio_board(OBJECT(machine), soc);
     qemu_register_reset(dgl_imx6_uart_reset, s);
@@ -462,8 +523,11 @@ void dgl_imx6_build(DglNodeMachineState *s, MachineState *machine,
             if (i2c[bus][addr]) {
                 g_autofree char *slot = g_strdup_printf("i2c%u", bus + 1);
 
+                QDict *c = i2c[bus][addr];
+                DglPadRoute *route = dgl_imx6_pads(s, iomuxc_pinctrl, c, true);
+
                 dgl_i2c_bridge_attach(s, OBJECT(soc), soc->i2c[bus].bus, slot,
-                                      i2c[bus][addr] - 1);
+                                      dgl_desc_u32(c, "id", slot), route);
                 break;
             }
         }
@@ -480,7 +544,6 @@ void dgl_imx6_build(DglNodeMachineState *s, MachineState *machine,
     object_property_add_child(OBJECT(soc), "iomuxc-gpr", OBJECT(iomuxc_gpr));
     sysbus_realize_and_unref(SYS_BUS_DEVICE(iomuxc_gpr), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(iomuxc_gpr), 0, FSL_IMX6_IOMUXC_ADDR);
-    iomuxc_pinctrl = qdev_new("dgl-imx6-pinctrl");
     object_property_add_child(OBJECT(soc), "iomuxc-pinctrl", OBJECT(iomuxc_pinctrl));
     sysbus_realize_and_unref(SYS_BUS_DEVICE(iomuxc_pinctrl), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(iomuxc_pinctrl), 0, FSL_IMX6_IOMUXC_ADDR + 0x03c);

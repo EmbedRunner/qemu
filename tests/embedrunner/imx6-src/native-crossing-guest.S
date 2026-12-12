@@ -16,6 +16,26 @@ _start:
     ldr r1, =0x12345678
     str r1, [r5]
 
+    /* Disconnected at reset. Check a wrong daisy and disabled output too. */
+    ldr r7, =0x020e0000       /* IOMUXC */
+    bl expect_nack
+    mov r0, #0x16
+    str r0, [r7, #0x0a4]      /* EIM_D21 ALT6 SION */
+    mov r0, #0x11
+    str r0, [r7, #0x0c4]      /* EIM_D28 ALT1 SION */
+    mov r0, #0x830
+    str r0, [r7, #0x3b8]      /* ODE, DSE */
+    str r0, [r7, #0x3d8]
+    mov r0, #1
+    str r0, [r7, #0x89c]      /* wrong SDA input */
+    bl expect_nack
+    mov r0, #0
+    str r0, [r7, #0x89c]
+    str r0, [r7, #0x3d8]      /* output disabled */
+    bl expect_nack
+    mov r0, #0x830
+    str r0, [r7, #0x3d8]
+
     mov r0, #0x80             /* IEN */
     strh r0, [r4, #8]
     mov r0, #0xb0             /* IEN | MSTA | MTX */
@@ -24,12 +44,14 @@ _start:
     strh r0, [r4, #16]
     ldrh r0, [r4, #12]
     tst r0, #1                /* RXAK: 1 is NACK */
-    bne bad_bus
+    movne r6, #12
+    bne done
     mov r0, #0x41
     strh r0, [r4, #16]
     ldrh r0, [r4, #12]
     tst r0, #1
-    bne bad_bus
+    movne r6, #13
+    bne done
     ldr r0, [r5, #8]          /* ordered before the MMIO write returns */
     ldr r1, =0x12345639
     cmp r0, r1
@@ -40,7 +62,8 @@ _start:
     strh r0, [r4, #8]
     ldrh r0, [r4, #12]
     cmp r0, #0x81
-    bne bad_bus
+    movne r6, #14
+    bne done
 
     mov r0, #0x80
     strh r0, [r4, #8]
@@ -50,7 +73,8 @@ _start:
     strh r0, [r4, #16]
     ldrh r0, [r4, #12]
     tst r0, #1
-    bne bad_bus
+    movne r6, #15
+    bne done
     mov r0, #0xa8             /* receive, NACK this one byte */
     strh r0, [r4, #8]
     ldrh r0, [r4, #16]        /* dummy read starts reception */
@@ -58,7 +82,8 @@ _start:
     strh r0, [r4, #8]
     ldrh r0, [r4, #16]
     cmp r0, #0x5a
-    bne bad_bus
+    movne r6, #16
+    bne done
 
     mov r0, #0xb0
     strh r0, [r4, #8]
@@ -66,7 +91,8 @@ _start:
     strh r0, [r4, #16]
     ldrh r0, [r4, #12]
     tst r0, #1
-    beq bad_bus
+    moveq r6, #18
+    beq done
     mov r0, #0x80
     strh r0, [r4, #8]
 
@@ -78,8 +104,27 @@ _start:
     strh r0, [r4, #16]
     ldrh r0, [r4, #12]
     tst r0, #1
-    beq bad_bus
+    moveq r6, #19
+    beq done
     mov r0, #0x80
+    strh r0, [r4, #8]
+
+    /* Remux and restore between guest operations: no byte or STOP. */
+    bl address
+    tst r0, #1
+    movne r6, #11
+    bne done
+    mov r0, #5
+    str r0, [r7, #0x0c4]
+    mov r0, #0x11
+    str r0, [r7, #0x0c4]
+    mov r0, #0x41
+    strh r0, [r4, #16]
+    ldrh r0, [r4, #12]
+    tst r0, #1
+    moveq r6, #17
+    beq done
+    mov r0, #0
     strh r0, [r4, #8]
 
     /* Poll in guest time with a finite budget. The host also enforces a deadline. */
@@ -92,8 +137,24 @@ _start:
     bne 1b
     mov r6, #4
     b done
-bad_bus:
-    mov r6, #3
+address:
+    mov r0, #0x80
+    strh r0, [r4, #8]
+    mov r0, #0xb0
+    strh r0, [r4, #8]
+    mov r0, #0x90
+    strh r0, [r4, #16]
+    ldrh r0, [r4, #12]
+    bx lr
+expect_nack:
+    mov r8, lr
+    bl address
+    tst r0, #1
+    moveq r6, #20
+    beq done
+    mov r0, #0
+    strh r0, [r4, #8]
+    bx r8
 done:
     str r6, [r5, #4]
 2:

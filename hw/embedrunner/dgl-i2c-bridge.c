@@ -40,6 +40,8 @@ struct DglI2cBridge {
     I2CSlave parent;
     DglNodeMachineState *s;
     char *slot;
+    DglPadRoute *route;
+    bool connected;
     uint32_t crossing;          /* any I2C crossing of the slot: names its bus */
     int addr;                   /* address of the open transfer, -1: none */
 };
@@ -61,6 +63,14 @@ static uint32_t dgl_i2c_op(DglI2cBridge *b, uint32_t op, uint32_t data)
     if (!s->link || b->addr < 0) {
         return fail;
     }
+    if (b->route && op != DGL_I2C_DISCONNECT) {
+        bool start = op == DGL_I2C_START_READ || op == DGL_I2C_START_WRITE;
+
+        if (!dgl_i2c_pads_live(b->route) || (!start && !b->connected)) {
+            return fail;
+        }
+        b->connected = op != DGL_I2C_STOP;
+    }
     rc = dgl_link_i2c(s->link, cpu, b->crossing, op, data,
                       qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), &result, dgl_i2c_apply, s);
     if (rc != DGL_OK) {
@@ -68,6 +78,17 @@ static uint32_t dgl_i2c_op(DglI2cBridge *b, uint32_t op, uint32_t data)
         return fail;
     }
     return result;
+}
+
+/* Called while the causal mux/pad write still owns the BQL. */
+void dgl_i2c_disconnect(DeviceState *bridge)
+{
+    DglI2cBridge *b = DGL_I2C_BRIDGE(bridge);
+
+    if (b->connected) {
+        b->connected = false;
+        dgl_i2c_op(b, DGL_I2C_DISCONNECT, 0);
+    }
 }
 
 /* Takes part in every non-broadcast transfer while QEMU scans the bus. */
@@ -162,7 +183,7 @@ static void dgl_i2c_register_types(void)
 type_init(dgl_i2c_register_types)
 
 void dgl_i2c_bridge_attach(DglNodeMachineState *s, Object *parent, I2CBus *bus,
-                           const char *slot, uint32_t crossing)
+                           const char *slot, uint32_t crossing, DglPadRoute *route)
 {
     DeviceState *dev = qdev_new(TYPE_DGL_I2C_BRIDGE);
     DglI2cBridge *b = DGL_I2C_BRIDGE(dev);
@@ -171,6 +192,10 @@ void dgl_i2c_bridge_attach(DglNodeMachineState *s, Object *parent, I2CBus *bus,
     b->s = s;
     b->slot = g_strdup(slot);
     b->crossing = crossing;
+    b->route = route;
+    if (route) {
+        dgl_imx6_attach_bridge(route, dev);
+    }
     object_property_add_child(parent, name, OBJECT(dev));
     qdev_realize_and_unref(dev, BUS(bus), &error_fatal);
 }

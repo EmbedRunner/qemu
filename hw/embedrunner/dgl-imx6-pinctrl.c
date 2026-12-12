@@ -3,6 +3,9 @@
 #include "hw/core/sysbus.h"
 #include "hw/core/irq.h"
 #include "migration/vmstate.h"
+#include "dgl-node.h"
+#include "hw/core/cpu.h"
+#include "qemu/error-report.h"
 
 #define TYPE_DGL_IMX6_PINCTRL "dgl-imx6-pinctrl"
 OBJECT_DECLARE_SIMPLE_TYPE(DglImx6Pinctrl, DGL_IMX6_PINCTRL)
@@ -128,13 +131,178 @@ static const PinctrlRange pinctrl_ranges[] = {
     { 0x944, 0x94c, 0x00000000, 0x00000001 },
 };
 
+typedef struct DglEnginePad {
+    uint32_t mux, control, select, alt, daisy;
+    bool pull_up, pull_down;
+} DglEnginePad;
+
+struct DglPadRoute {
+    DglImx6Pinctrl *controller;
+    DglNodeMachineState *machine;
+    uint32_t crossing;
+    DglEnginePad pads[2];
+    bool i2c;
+    DeviceState *bridge;
+};
+
+void dgl_imx6_attach_bridge(DglPadRoute *route, DeviceState *bridge)
+{
+    route->bridge = bridge;
+}
+
 struct DglImx6Pinctrl {
     SysBusDevice parent_obj;
+    DglPadRoute route[5]; /* I2C1, I2C2, UART1, UART4, UART5 */
+    unsigned nroute;
     MemoryRegion mmio;
     uint32_t reg[PINCTRL_WORDS];
     bool enet_irq;
     qemu_irq gpio6;
 };
+
+/*
+ * The IOMUXC and transfer callbacks run under the BQL. Read the actual
+ * registers, including the reset/migration state, for every direction. A
+ * remux followed by a remux back between bus bytes must still break I2C.
+ */
+static bool pad_live(DglPadRoute *route, unsigned index)
+{
+    DglEnginePad *p = &route->pads[index];
+    DglImx6Pinctrl *s = route->controller;
+    uint32_t mux, ctl;
+    bool internal_pull, up;
+
+    if (!p->mux) {
+        return false;
+    }
+    mux = s->reg[(p->mux - PINCTRL_FIRST) / 4];
+    ctl = s->reg[(p->control - PINCTRL_FIRST) / 4];
+    if ((mux & 7) != p->alt ||
+        (p->select && s->reg[(p->select - PINCTRL_FIRST) / 4] != p->daisy)) {
+        return false;
+    }
+    if (!route->i2c && index == 1) {
+        return true; /* UART RX does not require the output driver. */
+    }
+    if (!(ctl & (7 << 3))) {
+        return false; /* DSE = high impedance */
+    }
+
+    /* IMX6DQRM §36.4: PKE, PUE, PUS, ODE. Ignore the keeper as a pull. */
+    internal_pull = (ctl & (3 << 12)) == (3 << 12);
+    up = (ctl & (3 << 14)) != 0;
+    if (route->i2c) {
+        if (!(mux & BIT(4)) || !(ctl & BIT(11))) {
+            return false; /* SION and open-drain are both required. */
+        }
+    } else if (!(ctl & BIT(11))) {
+        return true; /* push-pull UART TX */
+    }
+    return !p->pull_down && !(internal_pull && !up) &&
+           (p->pull_up || (internal_pull && up));
+}
+
+bool dgl_i2c_pads_live(DglPadRoute *route)
+{
+    return !route || (pad_live(route, 0) && pad_live(route, 1));
+}
+
+bool dgl_uart_pad_live(void *opaque, bool rx)
+{
+    return pad_live(opaque, rx ? 1 : 0);
+}
+
+static void pad_apply(void *opaque, const DglEvent *ev)
+{
+    dgl_node_apply(opaque, ev);
+}
+
+/* Version 4 reserves the two high bits of the UART frame's crossing ID.
+ * Only actual TX data (00) is eligible for routing. The other three
+ * events report the outcome after the UART and its pads checked the byte.
+ */
+void dgl_uart_pad_event(void *opaque, bool rx, bool delivered,
+                        const uint8_t *bytes, size_t count)
+{
+    DglPadRoute *route = opaque;
+    DglNodeMachineState *s = route->machine;
+    uint32_t cpu = current_cpu ? current_cpu->cpu_index : 0;
+    uint32_t id = route->crossing | (rx ? BIT(31) : 0) |
+                  (delivered ? 0 : BIT(30));
+
+    if (s->link && dgl_link_uart_tx(s->link, cpu, id, bytes, count,
+                                     qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                                     pad_apply, s) != DGL_OK) {
+        warn_report_once("dgl-node: UART pad observation failed");
+    }
+}
+
+DglPadRoute *dgl_imx6_pads(DglNodeMachineState *machine, DeviceState *dev,
+                           QDict *crossing, bool i2c)
+{
+    DglImx6Pinctrl *s = DGL_IMX6_PINCTRL(dev);
+    const QListEntry *e;
+    DglPadRoute *route;
+    const char *name = dgl_desc_str(crossing, "slot", "crossing");
+
+    if (!qdict_haskey(crossing, "pads")) {
+        return NULL; /* synthetic controller test */
+    }
+    if (s->nroute == G_N_ELEMENTS(s->route)) {
+        dgl_desc_fail("imx6q: too many physical routes");
+    }
+    route = &s->route[s->nroute++];
+    route->machine = machine;
+    route->crossing = dgl_desc_u32(crossing, "id", name);
+    if (route->crossing >= BIT(30)) {
+        dgl_desc_fail("imx6q: invalid physical crossing ID for %s", name);
+    }
+    route->controller = s;
+    route->i2c = i2c;
+    QLIST_FOREACH_ENTRY(dgl_desc_list(crossing, "pads", name), e) {
+        QDict *d = dgl_desc_entry(e, name);
+        const char *line = dgl_desc_str(d, "line", name);
+        const char *pull = dgl_desc_str(d, "pull", name);
+        unsigned i = !strcmp(line, i2c ? "scl" : "tx") ? 0 :
+                     !strcmp(line, i2c ? "sda" : "rx") ? 1 : 2;
+        DglEnginePad p = {
+            .mux = dgl_desc_u32(d, "mux", name),
+            .control = dgl_desc_u32(d, "control", name),
+            .select = dgl_desc_u32(d, "select", name),
+            .alt = dgl_desc_u32(d, "alt", name),
+            .daisy = dgl_desc_u32(d, "daisy", name),
+            .pull_up = !strcmp(pull, "up"),
+            .pull_down = !strcmp(pull, "down"),
+        };
+
+        if (i > 1 || route->pads[i].mux || p.alt > 7 || p.daisy > 3 ||
+            ((p.mux | p.control | p.select) & 3) ||
+            p.mux < 0x04c || p.mux > 0x35c ||
+            p.control < 0x360 || p.control > 0x744 ||
+            ((i2c || i == 1) ? (p.select < 0x7b0 || p.select >= PINCTRL_END)
+                             : p.select != 0) ||
+            (!p.pull_up && !p.pull_down && strcmp(pull, "none"))) {
+            dgl_desc_fail("imx6q: invalid %s pad on %s", line, name);
+        }
+        route->pads[i] = p;
+    }
+    if ((!route->pads[0].mux && !route->pads[1].mux) ||
+        (i2c && (!route->pads[0].mux || !route->pads[1].mux))) {
+        dgl_desc_fail("imx6q: missing physical pads on %s", name);
+    }
+    return route;
+}
+
+static void pinctrl_check_routes(DglImx6Pinctrl *s)
+{
+    for (unsigned i = 0; i < s->nroute; i++) {
+        DglPadRoute *route = &s->route[i];
+
+        if (route->bridge && !dgl_i2c_pads_live(route)) {
+            dgl_i2c_disconnect(route->bridge);
+        }
+    }
+}
 
 /* IMX6DQRM GPIO6 ALT1 + SION; ERR006687 ENET wake-up workaround. */
 static void pinctrl_enet_update(DglImx6Pinctrl *s)
@@ -197,6 +365,7 @@ static MemTxResult pinctrl_write(void *opaque, hwaddr offset, uint64_t value,
     }
     s->reg[offset / 4] = (range->reset & ~range->mask) | (value & range->mask);
     pinctrl_enet_update(s);
+    pinctrl_check_routes(s);
     return MEMTX_OK;
 }
 
@@ -220,6 +389,7 @@ static void pinctrl_reset(DeviceState *dev)
         }
     }
     s->enet_irq = false;
+    pinctrl_check_routes(s);
     pinctrl_enet_update(s);
 }
 

@@ -162,6 +162,16 @@ void dgl_uart_rx(DglNodeMachineState *s, uint32_t crossing, const uint8_t *data,
 void dgl_uart_save(DglNodeMachineState *s, QEMUFile *f);
 bool dgl_uart_load(DglNodeMachineState *s, QEMUFile *f, Error **errp);
 
+typedef struct DglPadRoute DglPadRoute;
+DglPadRoute *dgl_imx6_pads(DglNodeMachineState *machine, DeviceState *dev,
+                           QDict *crossing, bool i2c);
+void dgl_uart_pad_event(void *opaque, bool rx, bool delivered,
+                        const uint8_t *bytes, size_t count);
+bool dgl_uart_pad_live(void *opaque, bool rx);
+bool dgl_i2c_pads_live(DglPadRoute *route);
+void dgl_i2c_disconnect(DeviceState *bridge);
+void dgl_imx6_attach_bridge(DglPadRoute *route, DeviceState *bridge);
+
 /* ---- I2C crossings (dgl-i2c-bridge.c, DGL-105.4) -------------------------- */
 
 /*
@@ -169,7 +179,7 @@ bool dgl_uart_load(DglNodeMachineState *s, QEMUFile *f, Error **errp);
  * slot (the core finds the slot's bus of native targets by it).
  */
 void dgl_i2c_bridge_attach(DglNodeMachineState *s, Object *parent, I2CBus *bus,
-                           const char *slot, uint32_t crossing);
+                           const char *slot, uint32_t crossing, DglPadRoute *route);
 
 /* ---- Snapshots (dgl-snapshot.c, DGL-22) ----------------------------------- */
 

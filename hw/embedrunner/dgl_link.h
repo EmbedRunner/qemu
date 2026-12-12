@@ -161,6 +161,7 @@ int dgl_link_uart_tx(DglLink *link, uint32_t cpu, uint32_t crossing, const uint8
 #define DGL_I2C_READ        4  /* *result = the byte; the next READ ACKs it, NACK NACKs it */
 #define DGL_I2C_NACK        5  /* the controller NACKs the byte it read last */
 #define DGL_I2C_STOP        6
+#define DGL_I2C_DISCONNECT  7  /* lost physical route, abort without STOP */
 
 /*
  * Forward one bus operation of a QEMU I2C controller on crossing (any I2C crossing of
