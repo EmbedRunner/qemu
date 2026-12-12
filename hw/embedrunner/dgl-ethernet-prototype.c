@@ -13,7 +13,7 @@
 #include "qemu/atomic.h"
 
 #define CABLE_PATH "DGL_ETHERNET_PROTO_FILE"
-#define CABLE_MAGIC "DGLETH03"
+#define CABLE_MAGIC "DGLETH04"
 #define FRAME_BYTES 1514
 #define BANK_SLOTS 64
 #define RX_SLOTS_MAX 64
@@ -25,6 +25,7 @@ typedef struct CableStats {
     uint64_t missing, peak;
     uint64_t rx_full, rx_queued, rx_peak, rx_pending;
     uint64_t mtu_samples, mtu_latency_sum, mtu_latency_max, mtu_queued;
+    uint64_t rx_expired, mtu_expired;
 } CableStats;
 
 typedef struct CableFrame {
@@ -44,6 +45,7 @@ typedef struct CableMemory {
     char magic[8];
     uint32_t slots;
     uint32_t rx_slots;
+    uint64_t rx_max_age_ns;
     CableStats stats[2];
     CableBank banks[2][2];
 } CableMemory;
@@ -51,7 +53,7 @@ typedef struct CableMemory {
 /* Keep the layout in sync with scripts/ethernet-prototype/benchmark.py. */
 QEMU_BUILD_BUG_ON(sizeof(CableFrame) != 1528);
 QEMU_BUILD_BUG_ON(sizeof(CableBank) != 97808);
-QEMU_BUILD_BUG_ON(sizeof(CableMemory) != 391584);
+QEMU_BUILD_BUG_ON(sizeof(CableMemory) != 391624);
 
 typedef struct DglEthernetCable {
     NetClientState nc;
@@ -62,6 +64,7 @@ typedef struct DglEthernetCable {
     uint32_t count;
     uint32_t slots;
     CableFrame *rx_queue;
+    uint64_t rx_max_age_ns;
     uint32_t rx_slots, rx_head, rx_count;
     unsigned side;
     bool opened;
@@ -154,12 +157,32 @@ static bool cable_deliver(DglEthernetCable *cable, const CableFrame *frame,
     return true;
 }
 
+static bool cable_expire(DglEthernetCable *cable, const CableFrame *frame,
+                         uint64_t now)
+{
+    CableStats *stats = &cable->memory->stats[cable->side];
+
+    /* The budget starts at FEC egress, including time in the shared bank. */
+    if (!cable->rx_max_age_ns || now < frame->sent_ns ||
+        now - frame->sent_ns <= cable->rx_max_age_ns) {
+        return false;
+    }
+    stats->rx_expired++;
+    if (frame->len == FRAME_BYTES) {
+        stats->mtu_expired++;
+    }
+    return true;
+}
+
 static bool cable_drain_rx(DglEthernetCable *cable, uint64_t now)
 {
     CableStats *stats = &cable->memory->stats[cable->side];
 
     while (cable->rx_count) {
-        if (!cable_deliver(cable, &cable->rx_queue[cable->rx_head], now)) {
+        const CableFrame *frame = &cable->rx_queue[cable->rx_head];
+
+        if (!cable_expire(cable, frame, now) &&
+            !cable_deliver(cable, frame, now)) {
             return false;
         }
         cable->rx_head = (cable->rx_head + 1) % cable->rx_slots;
@@ -226,7 +249,8 @@ void dgl_ethernet_advance(DglNodeMachineState *s, uint64_t now)
             stats->busy++;
             continue;
         }
-        if (ready && cable_deliver(cable, frame, now)) {
+        if (cable_expire(cable, frame, now) ||
+            (ready && cable_deliver(cable, frame, now))) {
             continue;
         }
         if (cable->rx_slots == 0) {
@@ -306,6 +330,7 @@ NetClientState *dgl_ethernet_create(DglNodeMachineState *s, const char **mac)
     cable->memory = memory;
     cable->slots = memory->slots;
     cable->rx_slots = memory->rx_slots;
+    cable->rx_max_age_ns = memory->rx_max_age_ns;
     cable->rx_queue = g_new(CableFrame, cable->rx_slots);
     error_setg(&cable->migration_blocker,
                "Ethernet prototype buffer is external");
