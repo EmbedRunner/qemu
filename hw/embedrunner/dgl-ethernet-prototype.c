@@ -17,6 +17,38 @@
 #define FRAME_BYTES 1514
 #define BANK_SLOTS 64
 #define RX_SLOTS_MAX 64
+#define TRACE_CAPACITY 4096
+#define ETHERNET_HEADER_BYTES 14
+
+/* Matches the capture ring in emrun-core/src/sim/ethernet_capture.rs. */
+typedef enum CableTraceOutcome {
+    CABLE_TRACE_TX = 0,
+    CABLE_TRACE_RX,
+    CABLE_TRACE_TX_FULL,
+    CABLE_TRACE_RX_FULL,
+    CABLE_TRACE_EXPIRED,
+    CABLE_TRACE_FEC_UNAVAILABLE,
+    CABLE_TRACE_INVALID_TX,
+} CableTraceOutcome;
+
+typedef struct CableTraceEvent {
+    uint64_t time_ns;
+    uint32_t frame_id;
+    uint16_t len;
+    uint8_t outcome;
+    uint8_t header_len;
+    uint8_t header[ETHERNET_HEADER_BYTES];
+    uint8_t reserved[2];
+} CableTraceEvent;
+
+typedef struct CableCapture {
+    uint32_t enabled, written, consumed, missed;
+    CableTraceEvent events[TRACE_CAPACITY];
+} CableCapture;
+
+QEMU_BUILD_BUG_ON(sizeof(CableTraceEvent) != 32);
+QEMU_BUILD_BUG_ON(sizeof(CableCapture) != 16 + 32 * TRACE_CAPACITY);
+
 
 typedef struct CableStats {
     uint64_t tx, tx_bytes, full, invalid;
@@ -32,6 +64,8 @@ typedef struct CableFrame {
     uint64_t sent_ns;
     uint16_t len;
     uint8_t bytes[FRAME_BYTES];
+    /* Reuse the trailing padding to preserve the cable ABI. */
+    uint32_t trace_id;
 } CableFrame;
 
 typedef struct CableBank {
@@ -59,6 +93,7 @@ typedef struct DglEthernetCable {
     NetClientState nc;
     DglNodeMachineState *machine;
     CableMemory *memory;
+    CableCapture *capture;
     Error *migration_blocker;
     uint64_t epoch;
     uint32_t count;
@@ -71,30 +106,70 @@ typedef struct DglEthernetCable {
     bool sealed;
 } DglEthernetCable;
 
+static void cable_trace(DglEthernetCable *cable, CableTraceOutcome outcome,
+                        uint64_t time_ns, uint32_t frame_id,
+                        const uint8_t *bytes, size_t len)
+{
+    CableCapture *capture = cable->capture;
+    CableTraceEvent *event;
+    uint32_t written;
+
+    if (!capture || !qatomic_read(&capture->enabled)) {
+        return;
+    }
+    written = qatomic_read(&capture->written);
+    if (written - qatomic_load_acquire(&capture->consumed) == TRACE_CAPACITY) {
+        qatomic_inc(&capture->missed);
+        return;
+    }
+    event = &capture->events[written % TRACE_CAPACITY];
+    event->time_ns = time_ns;
+    event->frame_id = frame_id;
+    event->len = MIN(len, UINT16_MAX);
+    event->outcome = outcome;
+    event->header_len = (len >= ETHERNET_HEADER_BYTES) ?
+                        ETHERNET_HEADER_BYTES : 0;
+    if (event->header_len) {
+        memcpy(event->header, bytes, ETHERNET_HEADER_BYTES);
+    }
+    qatomic_store_release(&capture->written, written + 1);
+}
+
+static void cable_trace_rx(DglEthernetCable *cable, CableTraceOutcome outcome,
+                           const CableFrame *frame, uint64_t now)
+{
+    cable_trace(cable, outcome, now, frame->trace_id, frame->bytes, frame->len);
+}
+
 static ssize_t cable_transmit(NetClientState *nc, const uint8_t *buf,
                               size_t len)
 {
     DglEthernetCable *cable = (DglEthernetCable *)nc;
     CableStats *stats = &cable->memory->stats[cable->side];
     CableFrame *frame;
+    uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
     stats->tx++;
     stats->tx_bytes += len;
     if (len < 14 || len > FRAME_BYTES || !cable->opened || cable->sealed) {
         stats->invalid++;
+        cable_trace(cable, CABLE_TRACE_INVALID_TX, now, stats->tx, buf, len);
         return len;
     }
     if (cable->count == cable->slots) {
         stats->full++;
+        cable_trace(cable, CABLE_TRACE_TX_FULL, now, stats->tx, buf, len);
         return len;
     }
 
     frame = &cable->memory->banks[cable->side][cable->epoch % 2]
                                   .frames[cable->count++];
-    frame->sent_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    frame->sent_ns = now;
+    frame->trace_id = stats->tx;
     frame->len = len;
     memcpy(frame->bytes, buf, len);
     stats->peak = MAX(stats->peak, cable->count);
+    cable_trace(cable, CABLE_TRACE_TX, now, frame->trace_id, buf, len);
     return len;
 }
 
@@ -122,6 +197,7 @@ static bool cable_deliver(DglEthernetCable *cable, const CableFrame *frame,
 
     if (!cable->nc.peer || cable->nc.link_down) {
         stats->busy++;
+        cable_trace_rx(cable, CABLE_TRACE_FEC_UNAVAILABLE, frame, now);
         return true;
     }
     if (!qemu_can_send_packet(&cable->nc)) {
@@ -135,8 +211,10 @@ static bool cable_deliver(DglEthernetCable *cable, const CableFrame *frame,
     }
     if (delivered < 0) {
         stats->busy++;
+        cable_trace_rx(cable, CABLE_TRACE_FEC_UNAVAILABLE, frame, now);
         return true;
     }
+    cable_trace_rx(cable, CABLE_TRACE_RX, frame, now);
     stats->rx++;
     stats->rx_bytes += frame->len;
     if (now < frame->sent_ns) {
@@ -168,6 +246,7 @@ static bool cable_expire(DglEthernetCable *cable, const CableFrame *frame,
         return false;
     }
     stats->rx_expired++;
+    cable_trace_rx(cable, CABLE_TRACE_EXPIRED, frame, now);
     if (frame->len == FRAME_BYTES) {
         stats->mtu_expired++;
     }
@@ -191,13 +270,15 @@ static bool cable_drain_rx(DglEthernetCable *cable, uint64_t now)
     return true;
 }
 
-static void cable_enqueue_rx(DglEthernetCable *cable, const CableFrame *frame)
+static void cable_enqueue_rx(DglEthernetCable *cable, const CableFrame *frame,
+                             uint64_t now)
 {
     CableStats *stats = &cable->memory->stats[cable->side];
     uint32_t tail;
 
     if (cable->rx_count == cable->rx_slots) {
         stats->rx_full++;
+        cable_trace_rx(cable, CABLE_TRACE_RX_FULL, frame, now);
         return;
     }
     tail = (cable->rx_head + cable->rx_count) % cable->rx_slots;
@@ -247,6 +328,7 @@ void dgl_ethernet_advance(DglNodeMachineState *s, uint64_t now)
 
         if (frame->len < 14 || frame->len > FRAME_BYTES) {
             stats->busy++;
+            cable_trace_rx(cable, CABLE_TRACE_FEC_UNAVAILABLE, frame, now);
             continue;
         }
         if (cable_expire(cable, frame, now) ||
@@ -255,11 +337,12 @@ void dgl_ethernet_advance(DglNodeMachineState *s, uint64_t now)
         }
         if (cable->rx_slots == 0) {
             stats->busy++;
+            cable_trace_rx(cable, CABLE_TRACE_FEC_UNAVAILABLE, frame, now);
             continue;
         }
         /* The FEC gets one chance per grant once it reports busy. */
         ready = false;
-        cable_enqueue_rx(cable, frame);
+        cable_enqueue_rx(cable, frame, now);
     }
 }
 
@@ -270,6 +353,9 @@ static void cable_cleanup(NetClientState *nc)
     migrate_del_blocker(&cable->migration_blocker);
     cable->machine->ethernet = NULL;
     munmap(cable->memory, sizeof(CableMemory));
+    if (cable->capture) {
+        munmap(cable->capture, sizeof(CableCapture));
+    }
     g_free(cable->rx_queue);
 }
 
@@ -284,6 +370,7 @@ NetClientState *dgl_ethernet_create(DglNodeMachineState *s, QDict *desc,
                                     const char **mac)
 {
     const char *path = getenv(CABLE_PATH);
+    const char *trace_path = NULL;
     DglEthernetCable *cable;
     CableMemory *memory;
     struct stat status;
@@ -294,6 +381,7 @@ NetClientState *dgl_ethernet_create(DglNodeMachineState *s, QDict *desc,
         QDict *eth = dgl_desc_dict(desc, "ethernet", "description");
 
         path = dgl_desc_str(eth, "path", "ethernet");
+        trace_path = dgl_desc_opt_str(eth, "trace_path", "ethernet");
         side = dgl_desc_u32(eth, "side", "ethernet");
         if (side > 1) {
             dgl_desc_fail("Ethernet cable side must be 0 or 1");
@@ -335,6 +423,19 @@ NetClientState *dgl_ethernet_create(DglNodeMachineState *s, QDict *desc,
     cable->machine = s;
     cable->side = side;
     cable->memory = memory;
+    if (trace_path) {
+        fd = open(trace_path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0 || fstat(fd, &status) || !S_ISREG(status.st_mode) ||
+            status.st_size != sizeof(CableCapture)) {
+            dgl_desc_fail("cannot open Ethernet capture buffer");
+        }
+        cable->capture = mmap(NULL, sizeof(CableCapture),
+                              PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        if (cable->capture == MAP_FAILED) {
+            dgl_desc_fail("cannot map Ethernet capture buffer");
+        }
+    }
     cable->slots = memory->slots;
     cable->rx_slots = memory->rx_slots;
     cable->rx_max_age_ns = memory->rx_max_age_ns;
