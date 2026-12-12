@@ -426,7 +426,7 @@ void dgl_imx6_build(DglNodeMachineState *s, MachineState *machine,
     }
     object_property_set_bool(OBJECT(&soc->eth), "strict-irq-routing", true, &error_fatal);
     const char *cable_mac = NULL;
-    NetClientState *cable = dgl_ethernet_create(s, &cable_mac);
+    NetClientState *cable = dgl_ethernet_create(s, desc, &cable_mac);
     if (cable) {
         if (qdict_haskey(desc, "network")) {
             dgl_desc_fail("Ethernet prototype conflicts with "

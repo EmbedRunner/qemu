@@ -280,7 +280,8 @@ static NetClientInfo cable_info = {
     .cleanup = cable_cleanup,
 };
 
-NetClientState *dgl_ethernet_create(DglNodeMachineState *s, const char **mac)
+NetClientState *dgl_ethernet_create(DglNodeMachineState *s, QDict *desc,
+                                    const char **mac)
 {
     const char *path = getenv(CABLE_PATH);
     DglEthernetCable *cable;
@@ -289,18 +290,24 @@ NetClientState *dgl_ethernet_create(DglNodeMachineState *s, const char **mac)
     unsigned side;
     int fd;
 
-    if (!path) {
+    if (qdict_haskey(desc, "ethernet")) {
+        QDict *eth = dgl_desc_dict(desc, "ethernet", "description");
+
+        path = dgl_desc_str(eth, "path", "ethernet");
+        side = dgl_desc_u32(eth, "side", "ethernet");
+        if (side > 1) {
+            dgl_desc_fail("Ethernet cable side must be 0 or 1");
+        }
+    } else if (!path) {
         return NULL;
-    }
-    if (!strcmp(s->node_name, "a")) {
+    } else if (!strcmp(s->node_name, "a")) {
         side = 0;
-        *mac = "02:00:00:00:00:01";
     } else if (!strcmp(s->node_name, "b")) {
         side = 1;
-        *mac = "02:00:00:00:00:02";
     } else {
         dgl_desc_fail(CABLE_PATH " requires i.MX6Q nodes named a and b");
     }
+    *mac = side == 0 ? "02:00:00:00:00:01" : "02:00:00:00:00:02";
     fd = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) {
         dgl_desc_fail("opening Ethernet prototype buffer: %s", strerror(errno));
@@ -341,9 +348,10 @@ NetClientState *dgl_ethernet_create(DglNodeMachineState *s, const char **mac)
 
 #else
 
-NetClientState *dgl_ethernet_create(DglNodeMachineState *s, const char **mac)
+NetClientState *dgl_ethernet_create(DglNodeMachineState *s, QDict *desc,
+                                    const char **mac)
 {
-    if (getenv("DGL_ETHERNET_PROTO_FILE")) {
+    if (qdict_haskey(desc, "ethernet") || getenv("DGL_ETHERNET_PROTO_FILE")) {
         dgl_desc_fail("the Ethernet prototype requires a POSIX host");
     }
     return NULL;

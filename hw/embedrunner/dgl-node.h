@@ -118,7 +118,8 @@ void dgl_run_input(void *opaque, int n, int level);
 void dgl_machine_reset(MachineState *machine, ResetType type);
 void dgl_node_init_tables(DglNodeMachineState *s);
 void dgl_node_open_link(DglNodeMachineState *s);
-NetClientState *dgl_ethernet_create(DglNodeMachineState *s, const char **mac);
+NetClientState *dgl_ethernet_create(DglNodeMachineState *s, QDict *desc,
+                                    const char **mac);
 void dgl_ethernet_seal(DglNodeMachineState *s);
 void dgl_ethernet_advance(DglNodeMachineState *s, uint64_t now);
 void dgl_build(DglNodeMachineState *s, MachineState *machine, QDict *desc);
