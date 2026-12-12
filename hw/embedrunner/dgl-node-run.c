@@ -410,6 +410,7 @@ static void dgl_machine_ready(Notifier *n, void *data)
     DglNodeMachineState *s = container_of(n, DglNodeMachineState, machine_ready);
 
     dgl_debug_install();
+    dgl_ethernet_ready(s);
     qemu_bh_schedule(s->run_state_bh);
 }
 

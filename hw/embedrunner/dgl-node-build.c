@@ -46,7 +46,7 @@
 
 
 #define DGL_DESC_FORMAT "digilator-node"
-#define DGL_DESC_VERSION 2
+#define DGL_DESC_VERSION 3
 #define DGL_ARENA_ALIGN (64 * KiB)
 
 /* ---- Building the node ---------------------------------------------------- */
@@ -626,6 +626,15 @@ void dgl_build(DglNodeMachineState *s, MachineState *machine, QDict *desc)
                       " (this QEMU reads \"%s\" versions 1 to %d)",
                       format, version, DGL_DESC_FORMAT, DGL_DESC_VERSION);
     }
+    if (version == 3) {
+        if (!soc || strcmp(soc, "imx6q") ||
+            !qdict_haskey(desc, "ethernet") ||
+            qdict_haskey(desc, "network")) {
+            dgl_desc_fail("v3 requires a direct i.MX6Q Ethernet cable");
+        }
+    } else if (qdict_haskey(desc, "ethernet")) {
+        dgl_desc_fail("direct Ethernet requires description version 3");
+    }
     s->node_name = g_strdup(dgl_desc_str(desc, "node", "description"));
     if (version >= 2) {
         boot = dgl_desc_dict(desc, "boot", "description");
@@ -633,7 +642,7 @@ void dgl_build(DglNodeMachineState *s, MachineState *machine, QDict *desc)
     }
 
     if (soc) {
-        if (version != 2 || strcmp(soc, "imx6q")) {
+        if (version < 2 || strcmp(soc, "imx6q")) {
             dgl_desc_fail("description: unsupported SoC \"%s\"", soc);
         }
         dgl_imx6_build(s, machine, desc, boot);

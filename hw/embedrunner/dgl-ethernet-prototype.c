@@ -13,7 +13,7 @@
 #include "qemu/atomic.h"
 
 #define CABLE_PATH "DGL_ETHERNET_PROTO_FILE"
-#define CABLE_MAGIC "DGLETH04"
+#define CABLE_MAGIC "DGLETH05"
 #define FRAME_BYTES 1514
 #define BANK_SLOTS 64
 #define RX_SLOTS_MAX 64
@@ -42,12 +42,15 @@ typedef struct CableTraceEvent {
 } CableTraceEvent;
 
 typedef struct CableCapture {
+    char magic[8];
+    uint64_t cookie;
+    uint32_t side, ready_pid, peer_down, reserved;
     uint32_t enabled, written, consumed, missed;
     CableTraceEvent events[TRACE_CAPACITY];
 } CableCapture;
 
 QEMU_BUILD_BUG_ON(sizeof(CableTraceEvent) != 32);
-QEMU_BUILD_BUG_ON(sizeof(CableCapture) != 16 + 32 * TRACE_CAPACITY);
+QEMU_BUILD_BUG_ON(sizeof(CableCapture) != 48 + 32 * TRACE_CAPACITY);
 
 
 typedef struct CableStats {
@@ -80,14 +83,16 @@ typedef struct CableMemory {
     uint32_t slots;
     uint32_t rx_slots;
     uint64_t rx_max_age_ns;
+    uint64_t cookie;
     CableStats stats[2];
     CableBank banks[2][2];
+    CableBank pending[2];
 } CableMemory;
 
 /* Keep the layout in sync with scripts/ethernet-prototype/benchmark.py. */
 QEMU_BUILD_BUG_ON(sizeof(CableFrame) != 1528);
 QEMU_BUILD_BUG_ON(sizeof(CableBank) != 97808);
-QEMU_BUILD_BUG_ON(sizeof(CableMemory) != 391624);
+QEMU_BUILD_BUG_ON(sizeof(CableMemory) != 587248);
 
 typedef struct DglEthernetCable {
     NetClientState nc;
@@ -114,7 +119,7 @@ static void cable_trace(DglEthernetCable *cable, CableTraceOutcome outcome,
     CableTraceEvent *event;
     uint32_t written;
 
-    if (!capture || !qatomic_read(&capture->enabled)) {
+    if (!capture || !qatomic_load_acquire(&capture->enabled)) {
         return;
     }
     written = qatomic_read(&capture->written);
@@ -347,6 +352,19 @@ void dgl_ethernet_advance(DglNodeMachineState *s, uint64_t now)
     }
 }
 
+/* Acknowledge only after the FEC and lockstep link are both realized. */
+void dgl_ethernet_ready(DglNodeMachineState *s)
+{
+    DglEthernetCable *cable = s->ethernet;
+
+    if (cable && cable->capture) {
+        if (!cable->nc.peer || !s->grant_timer ||
+            qatomic_cmpxchg(&cable->capture->ready_pid, 0, getpid())) {
+            dgl_desc_fail("cannot attach Ethernet endpoint");
+        }
+    }
+}
+
 static void cable_cleanup(NetClientState *nc)
 {
     DglEthernetCable *cable = (DglEthernetCable *)nc;
@@ -381,8 +399,12 @@ NetClientState *dgl_ethernet_create(DglNodeMachineState *s, QDict *desc,
     if (qdict_haskey(desc, "ethernet")) {
         QDict *eth = dgl_desc_dict(desc, "ethernet", "description");
 
+        trace_path = dgl_desc_str(eth, "trace_path", "ethernet");
+        if (path || !g_path_is_absolute(trace_path) ||
+            !g_path_is_absolute(dgl_desc_str(eth, "path", "ethernet"))) {
+            dgl_desc_fail("v3 needs absolute, unambiguous Ethernet paths");
+        }
         path = dgl_desc_str(eth, "path", "ethernet");
-        trace_path = dgl_desc_opt_str(eth, "trace_path", "ethernet");
         side = dgl_desc_u32(eth, "side", "ethernet");
         if (side > 1) {
             dgl_desc_fail("Ethernet cable side must be 0 or 1");
@@ -436,6 +458,11 @@ NetClientState *dgl_ethernet_create(DglNodeMachineState *s, QDict *desc,
         if (cable->capture == MAP_FAILED) {
             dgl_desc_fail("cannot map Ethernet capture buffer");
         }
+        if (memcmp(cable->capture->magic, "DGLETR01", 8) ||
+            !memory->cookie || cable->capture->cookie != memory->cookie ||
+            cable->capture->side != side || cable->capture->ready_pid) {
+            dgl_desc_fail("Ethernet capture ABI or endpoint mismatch");
+        }
     }
     cable->slots = memory->slots;
     cable->rx_slots = memory->rx_slots;
@@ -457,6 +484,10 @@ NetClientState *dgl_ethernet_create(DglNodeMachineState *s, QDict *desc,
         dgl_desc_fail("the Ethernet prototype requires a POSIX host");
     }
     return NULL;
+}
+
+void dgl_ethernet_ready(DglNodeMachineState *s)
+{
 }
 
 void dgl_ethernet_seal(DglNodeMachineState *s)

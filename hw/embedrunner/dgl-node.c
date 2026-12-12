@@ -118,9 +118,8 @@
 #include "target/arm/multiprocessing.h"
 #include "dgl-node.h"
 
-/* Node description format accepted by this bridge (versions 1 and 2). */
+/* Fallback description when desc= is absent. */
 #define DGL_DESC_FORMAT  "digilator-node"
-#define DGL_DESC_VERSION 2
 
 /* Fixed M0 layout, used when desc= is absent. */
 #define DGL_M0_FLASH_SIZE   (1 * MiB)
