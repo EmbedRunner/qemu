@@ -13,15 +13,18 @@
 #include "qemu/atomic.h"
 
 #define CABLE_PATH "DGL_ETHERNET_PROTO_FILE"
-#define CABLE_MAGIC "DGLETH01"
+#define CABLE_MAGIC "DGLETH03"
 #define FRAME_BYTES 1514
 #define BANK_SLOTS 64
+#define RX_SLOTS_MAX 64
 
 typedef struct CableStats {
     uint64_t tx, tx_bytes, full, invalid;
     uint64_t rx, rx_bytes, busy;
     uint64_t latency_sum, latency_min, latency_max, clock_skew;
     uint64_t missing, peak;
+    uint64_t rx_full, rx_queued, rx_peak, rx_pending;
+    uint64_t mtu_samples, mtu_latency_sum, mtu_latency_max, mtu_queued;
 } CableStats;
 
 typedef struct CableFrame {
@@ -40,7 +43,7 @@ typedef struct CableBank {
 typedef struct CableMemory {
     char magic[8];
     uint32_t slots;
-    uint32_t reserved;
+    uint32_t rx_slots;
     CableStats stats[2];
     CableBank banks[2][2];
 } CableMemory;
@@ -48,7 +51,7 @@ typedef struct CableMemory {
 /* Keep the layout in sync with scripts/ethernet-prototype/benchmark.py. */
 QEMU_BUILD_BUG_ON(sizeof(CableFrame) != 1528);
 QEMU_BUILD_BUG_ON(sizeof(CableBank) != 97808);
-QEMU_BUILD_BUG_ON(sizeof(CableMemory) != 391456);
+QEMU_BUILD_BUG_ON(sizeof(CableMemory) != 391584);
 
 typedef struct DglEthernetCable {
     NetClientState nc;
@@ -58,6 +61,8 @@ typedef struct DglEthernetCable {
     uint64_t epoch;
     uint32_t count;
     uint32_t slots;
+    CableFrame *rx_queue;
+    uint32_t rx_slots, rx_head, rx_count;
     unsigned side;
     bool opened;
     bool sealed;
@@ -104,6 +109,85 @@ void dgl_ethernet_seal(DglNodeMachineState *s)
     cable->sealed = true;
 }
 
+/* Return false only if the FEC can be retried at a later grant. */
+static bool cable_deliver(DglEthernetCable *cable, const CableFrame *frame,
+                          uint64_t now)
+{
+    CableStats *stats = &cable->memory->stats[cable->side];
+    ssize_t delivered;
+    uint64_t latency;
+
+    if (!cable->nc.peer || cable->nc.link_down) {
+        stats->busy++;
+        return true;
+    }
+    if (!qemu_can_send_packet(&cable->nc)) {
+        return false;
+    }
+    delivered = qemu_send_packet(&cable->nc, frame->bytes, frame->len);
+    if (delivered == 0) {
+        /* Only the cable FIFO may retain frames between grants. */
+        qemu_purge_queued_packets(&cable->nc);
+        return false;
+    }
+    if (delivered < 0) {
+        stats->busy++;
+        return true;
+    }
+    stats->rx++;
+    stats->rx_bytes += frame->len;
+    if (now < frame->sent_ns) {
+        stats->clock_skew++;
+        return true;
+    }
+    latency = now - frame->sent_ns;
+    stats->latency_sum += latency;
+    if (stats->rx - stats->clock_skew == 1 || latency < stats->latency_min) {
+        stats->latency_min = latency;
+    }
+    stats->latency_max = MAX(stats->latency_max, latency);
+    if (frame->len == FRAME_BYTES) {
+        stats->mtu_samples++;
+        stats->mtu_latency_sum += latency;
+        stats->mtu_latency_max = MAX(stats->mtu_latency_max, latency);
+    }
+    return true;
+}
+
+static bool cable_drain_rx(DglEthernetCable *cable, uint64_t now)
+{
+    CableStats *stats = &cable->memory->stats[cable->side];
+
+    while (cable->rx_count) {
+        if (!cable_deliver(cable, &cable->rx_queue[cable->rx_head], now)) {
+            return false;
+        }
+        cable->rx_head = (cable->rx_head + 1) % cable->rx_slots;
+        stats->rx_pending = --cable->rx_count;
+    }
+    return true;
+}
+
+static void cable_enqueue_rx(DglEthernetCable *cable, const CableFrame *frame)
+{
+    CableStats *stats = &cable->memory->stats[cable->side];
+    uint32_t tail;
+
+    if (cable->rx_count == cable->rx_slots) {
+        stats->rx_full++;
+        return;
+    }
+    tail = (cable->rx_head + cable->rx_count) % cable->rx_slots;
+    /* The peer may overwrite this shared bank after the next grant. */
+    cable->rx_queue[tail] = *frame;
+    stats->rx_queued++;
+    if (frame->len == FRAME_BYTES) {
+        stats->mtu_queued++;
+    }
+    stats->rx_pending = ++cable->rx_count;
+    stats->rx_peak = MAX(stats->rx_peak, cable->rx_count);
+}
+
 void dgl_ethernet_advance(DglNodeMachineState *s, uint64_t now)
 {
     DglEthernetCable *cable = s->ethernet;
@@ -111,6 +195,7 @@ void dgl_ethernet_advance(DglNodeMachineState *s, uint64_t now)
     const CableBank *bank;
     uint64_t completed;
     uint32_t count;
+    bool ready;
 
     if (!cable) {
         return;
@@ -125,6 +210,9 @@ void dgl_ethernet_advance(DglNodeMachineState *s, uint64_t now)
     cable->count = 0;
     cable->sealed = false;
     stats = &cable->memory->stats[cable->side];
+
+    /* Retry older frames before reading the new batch, even if it is empty. */
+    ready = cable_drain_rx(cable, now);
     bank = &cable->memory->banks[1 - cable->side][completed % 2];
     if (qatomic_load_acquire(&bank->generation) != completed + 1) {
         stats->missing++;
@@ -133,37 +221,21 @@ void dgl_ethernet_advance(DglNodeMachineState *s, uint64_t now)
     count = MIN(bank->count, cable->slots);
     for (uint32_t i = 0; i < count; i++) {
         const CableFrame *frame = &bank->frames[i];
-        ssize_t delivered = 0;
-        uint64_t latency;
 
         if (frame->len < 14 || frame->len > FRAME_BYTES) {
             stats->busy++;
             continue;
         }
-        if (cable->nc.peer && !cable->nc.link_down &&
-            qemu_can_send_packet(&cable->nc)) {
-            delivered = qemu_send_packet(&cable->nc, frame->bytes, frame->len);
-            if (delivered == 0) {
-                qemu_purge_queued_packets(&cable->nc);
-            }
+        if (ready && cable_deliver(cable, frame, now)) {
+            continue;
         }
-        if (delivered <= 0) {
+        if (cable->rx_slots == 0) {
             stats->busy++;
             continue;
         }
-        stats->rx++;
-        stats->rx_bytes += frame->len;
-        if (now < frame->sent_ns) {
-            stats->clock_skew++;
-            continue;
-        }
-        latency = now - frame->sent_ns;
-        stats->latency_sum += latency;
-        if (stats->rx - stats->clock_skew == 1 ||
-            latency < stats->latency_min) {
-            stats->latency_min = latency;
-        }
-        stats->latency_max = MAX(stats->latency_max, latency);
+        /* The FEC gets one chance per grant once it reports busy. */
+        ready = false;
+        cable_enqueue_rx(cable, frame);
     }
 }
 
@@ -174,6 +246,7 @@ static void cable_cleanup(NetClientState *nc)
     migrate_del_blocker(&cable->migration_blocker);
     cable->machine->ethernet = NULL;
     munmap(cable->memory, sizeof(CableMemory));
+    g_free(cable->rx_queue);
 }
 
 static NetClientInfo cable_info = {
@@ -220,7 +293,8 @@ NetClientState *dgl_ethernet_create(DglNodeMachineState *s, const char **mac)
         dgl_desc_fail("mapping Ethernet prototype buffer failed");
     }
     if (memcmp(memory->magic, CABLE_MAGIC, sizeof(memory->magic)) ||
-        memory->slots < 1 || memory->slots > BANK_SLOTS) {
+        memory->slots < 1 || memory->slots > BANK_SLOTS ||
+        memory->rx_slots > RX_SLOTS_MAX) {
         munmap(memory, sizeof(*memory));
         dgl_desc_fail("invalid Ethernet prototype header");
     }
@@ -231,6 +305,8 @@ NetClientState *dgl_ethernet_create(DglNodeMachineState *s, const char **mac)
     cable->side = side;
     cable->memory = memory;
     cable->slots = memory->slots;
+    cable->rx_slots = memory->rx_slots;
+    cable->rx_queue = g_new(CableFrame, cable->rx_slots);
     error_setg(&cable->migration_blocker,
                "Ethernet prototype buffer is external");
     migrate_add_blocker(&cable->migration_blocker, &error_fatal);
