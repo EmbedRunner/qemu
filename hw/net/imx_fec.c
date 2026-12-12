@@ -233,8 +233,18 @@ static void imx_phy_update_irq(void *opaque, int n, int level)
 
 static void imx_eth_set_link(NetClientState *nc)
 {
-    lan9118_phy_update_link(&IMX_FEC(qemu_get_nic_opaque(nc))->mii,
-                            nc->link_down);
+    IMXFECState *s = IMX_FEC(qemu_get_nic_opaque(nc));
+
+    if (s->cable_disconnected) {
+        nc->link_down = true;
+    }
+    lan9118_phy_update_link(&s->mii, nc->link_down);
+}
+
+void imx_fec_disconnect(NetClientState *nc)
+{
+    IMX_FEC(qemu_get_nic_opaque(nc))->cable_disconnected = true;
+    imx_eth_set_link(nc);
 }
 
 static uint32_t imx_phy_read(IMXFECState *s, int reg)

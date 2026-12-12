@@ -75,7 +75,7 @@ typedef struct CableFrame {
 typedef struct CableBank {
     uint64_t generation;
     uint32_t count;
-    uint32_t reserved;
+    uint32_t head; /* FIFO only */
     CableFrame frames[BANK_SLOTS];
 } CableBank;
 
@@ -104,10 +104,11 @@ typedef struct DglEthernetCable {
     uint64_t epoch;
     uint32_t count;
     uint32_t slots;
-    CableFrame *rx_queue;
+    CableBank *rx_queue;
     uint64_t rx_max_age_ns;
-    uint32_t rx_slots, rx_head, rx_count;
+    uint32_t rx_slots;
     unsigned side;
+    bool disconnected;
     bool opened;
     bool sealed;
 } DglEthernetCable;
@@ -175,6 +176,8 @@ static ssize_t cable_transmit(NetClientState *nc, const uint8_t *buf,
     frame->trace_id = stats->tx;
     frame->len = len;
     memcpy(frame->bytes, buf, len);
+    /* Keep unsealed work visible for a clean exit between grants. */
+    cable->memory->banks[cable->side][cable->epoch % 2].count = cable->count;
     stats->peak = MAX(stats->peak, cable->count);
     cable_trace(cable, CABLE_TRACE_TX, now, frame->trace_id, buf, len);
     return len;
@@ -185,11 +188,10 @@ void dgl_ethernet_seal(DglNodeMachineState *s)
     DglEthernetCable *cable = s->ethernet;
     CableBank *bank;
 
-    if (!cable || !cable->opened || cable->sealed) {
+    if (!cable || !cable->opened || cable->sealed || cable->disconnected) {
         return;
     }
     bank = &cable->memory->banks[cable->side][cable->epoch % 2];
-    bank->count = cable->count;
     qatomic_store_release(&bank->generation, cable->epoch + 1);
     cable->sealed = true;
 }
@@ -260,15 +262,17 @@ static bool cable_drain_rx(DglEthernetCable *cable, uint64_t now)
 {
     CableStats *stats = &cable->memory->stats[cable->side];
 
-    while (cable->rx_count) {
-        const CableFrame *frame = &cable->rx_queue[cable->rx_head];
+    CableBank *queue = cable->rx_queue;
+
+    while (queue->count) {
+        const CableFrame *frame = &queue->frames[queue->head];
 
         if (!cable_expire(cable, frame, now) &&
             !cable_deliver(cable, frame, now)) {
             return false;
         }
-        cable->rx_head = (cable->rx_head + 1) % cable->rx_slots;
-        stats->rx_pending = --cable->rx_count;
+        queue->head = (queue->head + 1) % cable->rx_slots;
+        stats->rx_pending = --queue->count;
     }
     return true;
 }
@@ -277,34 +281,42 @@ static void cable_enqueue_rx(DglEthernetCable *cable, const CableFrame *frame,
                              uint64_t now)
 {
     CableStats *stats = &cable->memory->stats[cable->side];
+    CableBank *queue = cable->rx_queue;
     uint32_t tail;
 
-    if (cable->rx_count == cable->rx_slots) {
+    if (queue->count == cable->rx_slots) {
         stats->rx_full++;
         cable_trace_rx(cable, CABLE_TRACE_RX_FULL, frame, now);
         return;
     }
-    tail = (cable->rx_head + cable->rx_count) % cable->rx_slots;
+    tail = (queue->head + queue->count) % cable->rx_slots;
     /* The peer may overwrite this shared bank after the next grant. */
-    cable->rx_queue[tail] = *frame;
+    queue->frames[tail] = *frame;
     stats->rx_queued++;
     if (frame->len == FRAME_BYTES) {
         stats->mtu_queued++;
     }
-    stats->rx_pending = ++cable->rx_count;
-    stats->rx_peak = MAX(stats->rx_peak, cable->rx_count);
+    stats->rx_pending = ++queue->count;
+    stats->rx_peak = MAX(stats->rx_peak, queue->count);
 }
 
 void dgl_ethernet_advance(DglNodeMachineState *s, uint64_t now)
 {
     DglEthernetCable *cable = s->ethernet;
     CableStats *stats;
-    const CableBank *bank;
+    CableBank *bank;
     uint64_t completed;
     uint32_t count;
     bool ready;
 
-    if (!cable) {
+    if (!cable || cable->disconnected) {
+        return;
+    }
+    if (cable->capture && qatomic_load_acquire(&cable->capture->peer_down)) {
+        /* The core retired both directions before releasing this grant. */
+        cable->disconnected = true;
+        cable->nc.link_down = true;
+        imx_fec_disconnect(cable->nc.peer);
         return;
     }
     if (!cable->opened) {
@@ -323,6 +335,9 @@ void dgl_ethernet_advance(DglNodeMachineState *s, uint64_t now)
     bank = &cable->memory->banks[1 - cable->side][completed % 2];
     if (qatomic_load_acquire(&bank->generation) != completed + 1) {
         stats->missing++;
+        if (cable->capture) {
+            dgl_desc_fail("Ethernet grant has no matching peer bank");
+        }
         return;
     }
     count = MIN(bank->count, cable->slots);
@@ -346,6 +361,18 @@ void dgl_ethernet_advance(DglNodeMachineState *s, uint64_t now)
         /* The FEC gets one chance per grant once it reports busy. */
         ready = false;
         cable_enqueue_rx(cable, frame, now);
+    }
+    /* Every frame now has a terminal outcome or belongs to the FIFO. */
+    bank->count = 0;
+}
+
+/* QMP may restore a transient link, but cannot reconnect an exited peer. */
+static void cable_link_changed(NetClientState *nc)
+{
+    DglEthernetCable *cable = (DglEthernetCable *)nc;
+
+    if (cable->disconnected) {
+        nc->link_down = true;
     }
 }
 
@@ -372,7 +399,6 @@ static void cable_cleanup(NetClientState *nc)
     if (cable->capture) {
         munmap(cable->capture, sizeof(CableCapture));
     }
-    g_free(cable->rx_queue);
 }
 
 static NetClientInfo cable_info = {
@@ -380,6 +406,7 @@ static NetClientInfo cable_info = {
     .size = sizeof(DglEthernetCable),
     .receive = cable_transmit,
     .cleanup = cable_cleanup,
+    .link_status_changed = cable_link_changed,
 };
 
 NetClientState *dgl_ethernet_create(DglNodeMachineState *s, QDict *desc,
@@ -464,7 +491,7 @@ NetClientState *dgl_ethernet_create(DglNodeMachineState *s, QDict *desc,
     cable->slots = memory->slots;
     cable->rx_slots = memory->rx_slots;
     cable->rx_max_age_ns = memory->rx_max_age_ns;
-    cable->rx_queue = g_new(CableFrame, cable->rx_slots);
+    cable->rx_queue = &memory->pending[side];
     error_setg(&cable->migration_blocker,
                "Ethernet prototype buffer is external");
     migrate_add_blocker(&cable->migration_blocker, &error_fatal);

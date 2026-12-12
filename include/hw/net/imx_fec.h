@@ -42,6 +42,9 @@ typedef enum IMXFecRx {
     IMX_FEC_RX_DISCARD,
 } IMXFecRx;
 
+/* Permanent loss of the peer on the lockstep cable. */
+void imx_fec_disconnect(NetClientState *nc);
+
 IMXFecRx imx_fec_receive_checked(NetClientState *nc, const uint8_t *buf,
                                  size_t len);
 
@@ -266,6 +269,7 @@ struct IMXFECState {
 
     /*< public >*/
     NICState *nic;
+    bool cable_disconnected;
     NICConf conf;
     qemu_irq irq[2];
     MemoryRegion iomem;
