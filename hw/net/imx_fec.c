@@ -28,6 +28,7 @@
 #include "migration/vmstate.h"
 #include "system/dma.h"
 #include "qemu/log.h"
+#include "qemu/mem-reentrancy.h"
 #include "qemu/module.h"
 #include "net/checksum.h"
 #include "net/eth.h"
@@ -1041,7 +1042,8 @@ static ssize_t imx_fec_receive(NetClientState *nc, const uint8_t *buf,
     s->rx_descriptor = addr;
     imx_eth_enable_rx(s, false);
     imx_eth_update(s);
-    if (checked && (size || flags || result != MEMTX_OK)) {
+    /* LG alone marks an over-limit but fully received frame. */
+    if (checked && (size || (flags & ENET_BD_TR) || result != MEMTX_OK)) {
         return -EIO;
     }
     return len;
@@ -1178,7 +1180,8 @@ static ssize_t imx_enet_receive(NetClientState *nc, const uint8_t *buf,
     s->rx_descriptor = addr;
     imx_eth_enable_rx(s, false);
     imx_eth_update(s);
-    if (checked && (size || flags || result != MEMTX_OK)) {
+    /* LG alone marks an over-limit but fully received frame. */
+    if (checked && (size || (flags & ENET_BD_TR) || result != MEMTX_OK)) {
         return -EIO;
     }
     return len;
@@ -1230,27 +1233,33 @@ IMXFecRx imx_fec_receive_checked(NetClientState *nc, const uint8_t *buf,
                                  size_t len)
 {
     IMXFECState *s;
+    MemReentrancyGuard *guard;
+    bool enhanced;
     ssize_t result;
 
     if (nc->info != &imx_eth_net_info || nc->link_down) {
         return IMX_FEC_RX_DISCARD;
     }
     s = IMX_FEC(qemu_get_nic_opaque(nc));
-    if (!imx_eth_can_receive(nc)) {
+    guard = qemu_get_nic(nc)->reentrancy_guard;
+    if (guard->engaged_in_io || nc->receive_disabled ||
+        !imx_eth_can_receive(nc)) {
         return IMX_FEC_RX_RETRY;
     }
     if (!s->regs[ENET_MRBR]) {
         return IMX_FEC_RX_DISCARD;
     }
-    if (!s->is_fec && (s->regs[ENET_ECR] & ENET_ECR_EN1588)) {
-        if (s->regs[ENET_FTRL] < len + 4 +
-            ((s->regs[ENET_RACC] & ENET_RACC_SHIFT16) ? 2 : 0)) {
-            return IMX_FEC_RX_DISCARD;
-        }
-        result = imx_enet_receive(nc, buf, len, true);
-    } else {
-        result = imx_fec_receive(nc, buf, len, true);
+    enhanced = !s->is_fec && (s->regs[ENET_ECR] & ENET_ECR_EN1588);
+    if (enhanced && s->regs[ENET_FTRL] < len + 4 +
+        ((s->regs[ENET_RACC] & ENET_RACC_SHIFT16) ? 2 : 0)) {
+        return IMX_FEC_RX_DISCARD;
     }
+
+    /* Mirror qemu_deliver_packet_iov around every descriptor and DMA. */
+    guard->engaged_in_io = true;
+    result = enhanced ? imx_enet_receive(nc, buf, len, true) :
+                        imx_fec_receive(nc, buf, len, true);
+    guard->engaged_in_io = false;
     if (result == 0) {
         return IMX_FEC_RX_RETRY;
     }

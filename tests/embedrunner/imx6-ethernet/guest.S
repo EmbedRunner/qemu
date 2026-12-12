@@ -17,6 +17,13 @@ _start:
     ldr r2, [r1]
     cmp r2, #0
     beq 1b
+    tst r2, #4
+    ldrne r3, [r1, #8]
+    strne r3, [r0, #0x84]       /* RCR */
+    ldrne r3, [r1, #12]
+    strne r3, [r0, #0x1b0]      /* FTRL */
+    movne r3, #0x12
+    strne r3, [r0, #0x24]       /* ECR: enhanced descriptors */
     ldr r3, [r1, #4]
     str r3, [r0, #0x188]        /* MRBR */
     add r3, r1, #0x100
