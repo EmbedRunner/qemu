@@ -120,6 +120,7 @@ void dgl_output_handler(void *opaque, int n, int level);
 void dgl_timer_free(gpointer p);
 void dgl_start_cb(void *opaque);
 void dgl_run_input(void *opaque, int n, int level);
+void dgl_warm_reset(void *opaque, int line, int level);
 void dgl_machine_reset(MachineState *machine, ResetType type);
 void dgl_node_init_tables(DglNodeMachineState *s);
 void dgl_node_open_link(DglNodeMachineState *s);

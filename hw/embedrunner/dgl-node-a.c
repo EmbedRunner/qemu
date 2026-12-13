@@ -33,17 +33,6 @@
 #include "target/arm/cpu.h"
 #include "dgl-node.h"
 
-static void dgl_a_warm_reset(void *opaque, int line, int level)
-{
-    if (level) {
-        /*
-         * The core has reset native peripherals in this sync reply.
-         * A wired subsystem reset proceeds even with Linux -no-reboot.
-         */
-        qemu_system_reset_request(SHUTDOWN_CAUSE_SUBSYSTEM_RESET);
-    }
-}
-
 void dgl_a_build_cpu(DglNodeMachineState *s, QDict *cpu)
 {
     const char *path = dgl_desc_str(cpu, "path", "cpu");
@@ -74,7 +63,7 @@ void dgl_a_build_cpu(DglNodeMachineState *s, QDict *cpu)
         error_report_err(err);
         exit(1);
     }
-    qdev_init_gpio_in_named(DEVICE(obj), dgl_a_warm_reset, "dgl-warm-reset", 1);
+    qdev_init_gpio_in_named(DEVICE(obj), dgl_warm_reset, "dgl-warm-reset", 1);
     s->cpus[s->num_cpus++] = obj;
     g_hash_table_insert(s->devices, g_strdup(path), DEVICE(obj));
 }

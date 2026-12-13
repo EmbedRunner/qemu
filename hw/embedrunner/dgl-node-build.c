@@ -320,6 +320,17 @@ static void dgl_load_images(AddressSpace *as, QList *images)
 /* Default HCLK for legacy descriptions and CPUs without a clock wire. */
 #define DGL_DEFAULT_HCLK_HZ 168000000
 
+void dgl_warm_reset(void *opaque, int line, int level)
+{
+    if (level) {
+        /*
+         * Native reset effects precede the pulse. Finish the current reply
+         * before resetting the CPUs and QEMU devices.
+         */
+        qemu_system_reset_request(SHUTDOWN_CAUSE_SUBSYSTEM_RESET);
+    }
+}
+
 /* Reset handler of an M-profile core after the first (see armv7m_load_kernel). */
 static void dgl_reset_cpu(void *opaque)
 {
@@ -353,6 +364,7 @@ static void dgl_build_armv7m(DglNodeMachineState *s, QDict *cpu)
     object_initialize_child(OBJECT(s), name, container, TYPE_ARMV7M);
     armv7m = DEVICE(container);
     qdev_init_gpio_in_named_with_opaque(armv7m, dgl_run_input, s, "dgl-run", 1);
+    qdev_init_gpio_in_named(armv7m, dgl_warm_reset, "dgl-warm-reset", 1);
     dgl_set_properties(OBJECT(armv7m), dgl_desc_dict(cpu, "properties", path), path);
     if (s->start_delayed) {
         /* Held in reset until boot.start_ns (dgl_start_cb). */

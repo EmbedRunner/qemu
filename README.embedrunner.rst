@@ -56,3 +56,5 @@ Cortex-M qualification and controlled memory (D-130 tracking rule):
 * DGL-195.1.31.7.2, D-162 integration, managed memory read stalls.
   Suspend only the vCPU that reaches a busy region and retry the access
   after the native release event. Save the pending stalls in snapshots.
+* DGL-195.1.31.7.3, D-162 integration, Cortex-M warm-reset input.
+  Reuse the subsystem reset path after the native reset controller's pulse.
