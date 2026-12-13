@@ -78,3 +78,6 @@ Cortex-M qualification and controlled memory (D-130 tracking rule):
   An armv7m container can specify the CPUID variant and revision nibbles
   and a fixed SysTick CALIB value. Unset properties retain the CPU model's
   CPUID and derive CALIB from the reference clock.
+* Cortex-M RUN input ordering.
+  Apply the initial hold together with cold boot vectors before execution,
+  and recheck the hold before a queued CPU release.

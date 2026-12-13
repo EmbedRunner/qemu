@@ -42,9 +42,7 @@
 #include "system/reset.h"
 #include "system/cpus.h"
 #include "system/system.h"
-#include "target/arm/arm-powerctl.h"
 #include "target/arm/cpu.h"
-#include "target/arm/multiprocessing.h"
 #include "dgl-node.h"
 
 
@@ -300,6 +298,11 @@ static void dgl_time_grant(DglNodeMachineState *s, uint64_t until_ns)
     timer_mod(s->grant_timer, MIN(until_ns, (uint64_t)INT64_MAX));
 }
 
+static bool dgl_cpu_start_held(DglNodeMachineState *s)
+{
+    return s->run_held || (s->start_timer && timer_pending(s->start_timer));
+}
+
 void dgl_run_input(void *opaque, int n, int level)
 {
     DglNodeMachineState *s = opaque;
@@ -309,10 +312,14 @@ void dgl_run_input(void *opaque, int n, int level)
         return;
     }
     s->run_held = held;
+    if (s->link && !s->event_thread_started) {
+        /* The initial reset applies the final level after draining the link. */
+        return;
+    }
     if (held) {
         /* Finish processing the link reply before resetting the devices and CPUs. */
         qemu_system_reset_request(SHUTDOWN_CAUSE_SUBSYSTEM_RESET);
-    } else if (!s->start_timer || !timer_pending(s->start_timer)) {
+    } else {
         /* Wake the CPUs at this deadline, before icount can warp to another timer. */
         dgl_start_cb(s);
     }
@@ -321,7 +328,7 @@ void dgl_run_input(void *opaque, int n, int level)
 void dgl_machine_reset(MachineState *machine, ResetType type)
 {
     DglNodeMachineState *s = DGL_NODE_MACHINE(machine);
-    bool held = s->run_held || (s->start_timer && timer_pending(s->start_timer));
+    bool held = dgl_cpu_start_held(s);
 
     if (s->run_held || s->start_delayed) {
         for (unsigned i = 0; i < s->num_armv7m; i++) {
@@ -332,6 +339,7 @@ void dgl_machine_reset(MachineState *machine, ResetType type)
 
     if (s->link && !s->event_thread_started) {
         DglEvent ev;
+        bool initial_held;
 
         bool require_boot_map = s->has_system_rom &&
                                 !runstate_check(RUN_STATE_INMIGRATE);
@@ -363,13 +371,19 @@ void dgl_machine_reset(MachineState *machine, ResetType type)
         if (require_boot_map && !s->boot_memory) {
             dgl_desc_fail("the core did not supply the cold boot map");
         }
-        if (s->boot_memory) {
+        initial_held = dgl_cpu_start_held(s);
+        if (s->boot_memory || initial_held != held) {
             /*
-             * The cold map arrived after the loader seeded the backing.
-             * Latch its vectors before any vCPU executes.
+             * The loader has seeded memory. Apply the initial RUN level
+             * and boot vectors before execution.
              */
             for (unsigned i = 0; i < s->num_armv7m; i++) {
-                cpu_reset(CPU(s->armv7m[i].cpu));
+                CPUState *cs = CPU(s->armv7m[i].cpu);
+
+                if (initial_held != held) {
+                    cs->start_powered_off = initial_held;
+                }
+                cpu_reset(cs);
             }
         }
         s->event_thread_started = true;
@@ -378,26 +392,33 @@ void dgl_machine_reset(MachineState *machine, ResetType type)
     }
 }
 
-/* boot.start_ns reached: power the (M-profile) cores on if RUN is released. */
+static void dgl_start_cpu(CPUState *cs, run_on_cpu_data data)
+{
+    DglNodeMachineState *s = data.host_ptr;
+
+    /* RUN may have gone low again before this queued work ran. */
+    if (!dgl_cpu_start_held(s) && ARM_CPU(cs)->power_state == PSCI_OFF &&
+        qemu_reset_requested_get() != SHUTDOWN_CAUSE_SUBSYSTEM_RESET) {
+        cpu_reset(cs);
+    }
+}
+
+/* RUN released or boot.start_ns reached. */
 void dgl_start_cb(void *opaque)
 {
     DglNodeMachineState *s = opaque;
 
-    if (s->run_held) {
+    if (dgl_cpu_start_held(s)) {
         return;
     }
     for (unsigned i = 0; i < s->num_armv7m; i++) {
         ARMCPU *cpu = s->armv7m[i].cpu;
-        int rc;
+        CPUState *cs = CPU(cpu);
 
-        if (cpu->power_state != PSCI_OFF) {
-            continue;
-        }
-        CPU(cpu)->start_powered_off = false;
-        rc = arm_set_cpu_on_and_reset(arm_cpu_mp_affinity(cpu));
-
-        if (rc != QEMU_ARM_POWERCTL_RET_SUCCESS) {
-            warn_report("dgl-node: cannot release CPU %u from reset (%d)", i, rc);
+        /* A pending subsystem reset also needs the released start state. */
+        cs->start_powered_off = false;
+        if (cpu->power_state == PSCI_OFF) {
+            async_run_on_cpu(cs, dgl_start_cpu, RUN_ON_CPU_HOST_PTR(s));
         }
     }
 }
