@@ -50,3 +50,6 @@ Cortex-M qualification and controlled memory (D-130 tracking rule):
   Include partial interrupt blocks in ICTR.
 * DGL-195.1.31.7.2, D-162 integration, 4a9b02128d.
   Use the protocol 13 header for controlled memory events.
+* DGL-195.1.31.7.2, D-162 integration, managed memory stores.
+  Route stores and opt-in errors through the link, with direct reads from
+  the shared backing and one-time firmware initialization.

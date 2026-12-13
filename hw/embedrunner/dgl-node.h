@@ -31,6 +31,7 @@ typedef struct DglMemory {
     uint64_t base;
     uint64_t size;
     bool read_only;
+    struct DglProxyRegion *writes;
 } DglMemory;
 
 struct DglNodeMachineState {
@@ -109,6 +110,8 @@ typedef struct DglProxyRegion {
     MemoryRegion mr;
     uint32_t id;
     uint64_t base;
+    uint64_t offset;   /* For a RAM-backed ROM device view, slice offset. */
+    bool fault_on_error;
 } DglProxyRegion;
 extern const char *dgl_desc_name;
 extern const MemoryRegionOps dgl_proxy_ops;

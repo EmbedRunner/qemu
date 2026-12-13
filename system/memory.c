@@ -3806,6 +3806,21 @@ bool memory_region_init_rom_device(MemoryRegion *mr, Object *owner,
     return false;
 }
 
+void memory_region_init_rom_device_view(MemoryRegion *mr,
+                                        MemoryRegion *backing,
+                                        const MemoryRegionOps *ops,
+                                        void *opaque, const char *name)
+{
+    assert(memory_region_is_ram(backing));
+    assert(backing->ram_block && ops);
+    memory_region_init_io(mr, memory_region_owner(backing), ops, opaque, name,
+                          memory_region_size(backing));
+    /* Keep one RAMBlock identity for TCG, shared memory and migration. */
+    mr->ram_block = backing->ram_block;
+    mr->rom_device = true;
+    mr->rom_device_view = true;
+}
+
 /*
  * Support system builds with CONFIG_FUZZ using a weak symbol and a stub for
  * the fuzz_dma_read_cb callback

@@ -569,6 +569,7 @@ struct MemoryRegion {
     bool readonly; /* For RAM regions */
     bool nonvolatile;
     bool rom_device;
+    bool rom_device_view;
     bool flush_coalesced_mmio;
     bool lockless_io;
     bool unmergeable;
@@ -1428,6 +1429,22 @@ bool memory_region_init_rom_device(MemoryRegion *mr,
                                    uint64_t size,
                                    Error **errp);
 
+
+/**
+ * memory_region_init_rom_device_view: wrap an existing RAM block with
+ * write callbacks and direct reads. The backing must outlive the view and
+ * continues to own the RAM block for migration. Map a slice with an alias
+ * when only part of the block needs these callbacks.
+ */
+void memory_region_init_rom_device_view(MemoryRegion *mr,
+                                        MemoryRegion *backing,
+                                        const MemoryRegionOps *ops,
+                                        void *opaque, const char *name);
+
+static inline bool memory_region_is_rom_device_view(const MemoryRegion *mr)
+{
+    return mr->rom_device_view;
+}
 
 /**
  * memory_region_owner: get a memory region's owner.

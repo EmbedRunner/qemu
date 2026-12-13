@@ -1273,9 +1273,10 @@ static void rom_reset(void *unused)
         } else {
             address_space_write_rom(rom->as, rom->addr, MEMTXATTRS_UNSPECIFIED,
                                     rom->data, rom->datasize);
+            MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
+            attrs.debug = rom->isrom; /* allow the loader to zero ROM tails */
             address_space_set(rom->as, rom->addr + rom->datasize, 0,
-                              rom->romsize - rom->datasize,
-                              MEMTXATTRS_UNSPECIFIED);
+                              rom->romsize - rom->datasize, attrs);
         }
         if (rom->isrom) {
             /* rom needs to be written only once */
@@ -1357,7 +1358,9 @@ int rom_check_and_register_reset(void)
         }
         section = memory_region_find(rom->mr ? rom->mr : get_system_memory(),
                                      rom->addr, 1);
-        rom->isrom = int128_nz(section.size) && memory_region_is_rom(section.mr);
+        rom->isrom = int128_nz(section.size) &&
+            (memory_region_is_rom(section.mr) ||
+             memory_region_is_rom_device_view(section.mr));
         memory_region_unref(section.mr);
     }
     if (found_overlap) {

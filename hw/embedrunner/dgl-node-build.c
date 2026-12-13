@@ -248,6 +248,7 @@ static void dgl_build_memories(DglNodeMachineState *s, MachineState *machine, QD
         uint64_t offset = dgl_desc_u64(m, "offset", path);
         bool read_only = dgl_desc_bool(m, "read_only", path);
         MemoryRegion *mr = g_new0(MemoryRegion, 1);
+        MemoryRegion *target = ram;
         DglMemory *mem = g_new0(DglMemory, 1);
 
         if (offset % DGL_ARENA_ALIGN || size == 0 || offset > arena_size ||
@@ -262,16 +263,26 @@ static void dgl_build_memories(DglNodeMachineState *s, MachineState *machine, QD
         if (!g_hash_table_insert(s->memories, g_strdup(path), mem)) {
             dgl_desc_fail("%s: duplicate memory path", path);
         }
-        /*
-         * A read-only alias discards guest stores as memory_region_init_rom
-         * does, while the ELF loader, the debugger and the core (through the
-         * shared arena) can still write it. A ROM device would add MMIO
-         * callbacks for nothing.
-         */
-        memory_region_init_alias(mr, OBJECT(s), path, ram, offset, size);
-        memory_region_set_readonly(mr, read_only);
+        if (qdict_haskey(m, "write_region")) {
+            DglProxyRegion *r = g_new0(DglProxyRegion, 1);
+            g_autofree char *name = g_strdup_printf("%s.writes", path);
+
+            r->s = s;
+            r->id = dgl_desc_u32(m, "write_region", path);
+            r->base = base;
+            r->offset = offset;
+            r->fault_on_error = true;
+            memory_region_init_rom_device_view(&r->mr, ram, &dgl_proxy_ops,
+                                               r, name);
+            mem->writes = r;
+            target = &r->mr;
+        }
+        /* Ordinary read-only aliases still discard guest stores. */
+        memory_region_init_alias(mr, OBJECT(s), path, target, offset, size);
+        memory_region_set_readonly(mr, read_only && !mem->writes);
         memory_region_add_subregion(sysmem, base, mr);
-        dgl_map_aliases(s, m, "aliases", path, ram, offset, size, read_only);
+        dgl_map_aliases(s, m, "aliases", path, target, offset, size,
+                       read_only && !mem->writes);
 
         if (!have_boot || (read_only && !boot_ro)) {
             *boot_base = base;
@@ -540,6 +551,8 @@ static void dgl_build_proxy_regions(DglNodeMachineState *s, QList *regions)
         r->id = dgl_desc_u32(d, "id", "proxy region");
         name = g_strdup_printf("dgl.proxy%u", r->id);
         r->base = dgl_desc_u64(d, "base", name);
+        r->fault_on_error = qdict_haskey(d, "fault_on_error") &&
+                            dgl_desc_bool(d, "fault_on_error", name);
         size = dgl_desc_u64(d, "size", name);
         if (size == 0) {
             dgl_desc_fail("%s: size must not be 0", name);

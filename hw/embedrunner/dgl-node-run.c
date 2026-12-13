@@ -92,43 +92,44 @@ static uint64_t dgl_access_pc(void)
     return UINT64_MAX;
 }
 
-static uint64_t dgl_proxy_read(void *opaque, hwaddr offset, unsigned size)
+static MemTxResult dgl_proxy_access(DglProxyRegion *r, hwaddr offset,
+                                    uint64_t *value, unsigned size, bool write)
 {
-    DglProxyRegion *r = opaque;
-    uint64_t value = 0;
-
     if (!r->s->link) {
-        return 0;
+        return MEMTX_OK;
     }
-    int rc = dgl_link_mmio(r->s->link, dgl_current_cpu(), r->id, offset, size, 0,
-                           dgl_now_ns(), dgl_access_pc(), &value, dgl_apply_sync, r->s);
+    int rc = dgl_link_mmio(r->s->link, dgl_current_cpu(), r->id, offset, size,
+                          write, dgl_now_ns(), dgl_access_pc(), value,
+                          dgl_apply_sync, r->s);
+    if (rc == DGL_ERR_BUS && r->fault_on_error) {
+        return MEMTX_ERROR;
+    }
     if (rc != DGL_OK) {
-        /* A bus error or a lost core both read as zero; the core logs details. */
-        warn_report_once("dgl-node: MMIO read at 0x%" HWADDR_PRIx " failed (%d)",
-                         r->base + offset, rc);
-        return 0;
+        warn_report_once("dgl-node: MMIO %s at 0x%" HWADDR_PRIx " failed (%d)",
+                         write ? "write" : "read", r->base + offset, rc);
+        *value = 0;
     }
-    return value;
+    return MEMTX_OK;
 }
 
-static void dgl_proxy_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
+static MemTxResult dgl_proxy_read(void *opaque, hwaddr offset, uint64_t *value,
+                                  unsigned size, MemTxAttrs attrs)
 {
     DglProxyRegion *r = opaque;
+    *value = 0;
+    return dgl_proxy_access(r, offset - r->offset, value, size, false);
+}
 
-    if (!r->s->link) {
-        return;
-    }
-    int rc = dgl_link_mmio(r->s->link, dgl_current_cpu(), r->id, offset, size, 1,
-                           dgl_now_ns(), dgl_access_pc(), &value, dgl_apply_sync, r->s);
-    if (rc != DGL_OK) {
-        warn_report_once("dgl-node: MMIO write at 0x%" HWADDR_PRIx " failed (%d)",
-                         r->base + offset, rc);
-    }
+static MemTxResult dgl_proxy_write(void *opaque, hwaddr offset, uint64_t value,
+                                   unsigned size, MemTxAttrs attrs)
+{
+    DglProxyRegion *r = opaque;
+    return dgl_proxy_access(r, offset - r->offset, &value, size, true);
 }
 
 const MemoryRegionOps dgl_proxy_ops = {
-    .read = dgl_proxy_read,
-    .write = dgl_proxy_write,
+    .read_with_attrs = dgl_proxy_read,
+    .write_with_attrs = dgl_proxy_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid.min_access_size = 1,
     .valid.max_access_size = 4,
@@ -560,7 +561,11 @@ static bool dgl_valid_invalidation(DglNodeMachineState *s, uint64_t addr, uint64
         MemoryRegion *mr = address_space_translate(&address_space_memory, addr,
                                                    &translated, &chunk, false,
                                                    MEMTXATTRS_UNSPECIFIED);
-        if (!chunk || !memory_region_is_ram(mr) || mr != MACHINE(s)->ram) {
+        MemoryRegion *ram = MACHINE(s)->ram;
+        bool managed = ram && memory_region_is_rom_device_view(mr) &&
+                       memory_region_get_ram_addr(mr) ==
+                       memory_region_get_ram_addr(ram);
+        if (!chunk || (mr != ram && !managed)) {
             rcu_read_unlock();
             return false;
         }
