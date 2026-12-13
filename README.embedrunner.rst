@@ -53,3 +53,6 @@ Cortex-M qualification and controlled memory (D-130 tracking rule):
 * DGL-195.1.31.7.2, D-162 integration, managed memory stores.
   Route stores and opt-in errors through the link, with direct reads from
   the shared backing and one-time firmware initialization.
+* DGL-195.1.31.7.2, D-162 integration, managed memory read stalls.
+  Suspend only the vCPU that reaches a busy region and retry the access
+  after the native release event. Save the pending stalls in snapshots.

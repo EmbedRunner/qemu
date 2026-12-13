@@ -17,7 +17,8 @@
  *     so a device re-asserting an unchanged level after a restore sends no
  *     SignalOut (which the original run would not have sent either);
  *   - bytes received over UART crossings that the device has not taken yet;
- *   - the root period of each Cortex-M CPU clock.
+ *   - the root period of each Cortex-M CPU clock;
+ *   - managed memory read stalls and the vCPUs waiting for each region.
  *
  * Timers the core armed (ScheduleTimer) are not saved here: the core keeps
  * their deadlines and re-arms them on the restored engine before it resumes,
@@ -30,12 +31,13 @@
 #include "qapi/error.h"
 #include "qemu/timer.h"
 #include "hw/core/clock.h"
+#include "hw/core/cpu.h"
 #include "migration/vmstate.h"
 #include "migration/qemu-file-types.h"
 #include "dgl-node.h"
 
 /* Format of the "bridge" field; bump on any change. */
-#define DGL_SNAPSHOT_VERSION 3
+#define DGL_SNAPSHOT_VERSION 4
 
 /* Longest output key accepted on load ("path#gpio#line"). */
 #define DGL_SNAPSHOT_MAX_KEY 4096
@@ -72,6 +74,74 @@ static gint dgl_cmp_str(gconstpointer a, gconstpointer b, gpointer unused)
     return strcmp(a, b);
 }
 
+static void dgl_save_busy_memories(DglNodeMachineState *s, QEMUFile *f)
+{
+    g_autoptr(GList) keys = g_hash_table_get_keys(s->memories);
+    uint32_t count = 0;
+
+    for (GList *l = keys; l; l = l->next) {
+        DglMemory *mem = g_hash_table_lookup(s->memories, l->data);
+        count += mem->busy_until != 0;
+    }
+    qemu_put_be32(f, count);
+    keys = g_list_sort_with_data(keys, dgl_cmp_str, NULL);
+    for (GList *l = keys; l; l = l->next) {
+        DglMemory *mem = g_hash_table_lookup(s->memories, l->data);
+        CPUState *cpu;
+        uint32_t waiting = 0;
+
+        if (!mem->busy_until) {
+            continue;
+        }
+        CPU_FOREACH(cpu) {
+            if (qatomic_read(&cpu->memory_stall) == &mem->writes->mr) {
+                assert(cpu->cpu_index < DGL_MAX_CPUS);
+                waiting |= 1U << cpu->cpu_index;
+            }
+        }
+        qemu_put_be64(f, mem->base);
+        qemu_put_be64(f, mem->busy_until);
+        qemu_put_be32(f, waiting);
+    }
+}
+
+static bool dgl_load_busy_memories(DglNodeMachineState *s, QEMUFile *f,
+                                   Error **errp)
+{
+    uint32_t count = qemu_get_be32(f);
+
+    if (count > g_hash_table_size(s->memories)) {
+        error_setg(errp, "dgl-node: snapshot lists too many busy memories");
+        return false;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        uint64_t base = qemu_get_be64(f);
+        uint64_t deadline = qemu_get_be64(f);
+        uint32_t waiting = qemu_get_be32(f);
+        DglMemory *mem = dgl_managed_memory_at(s, base);
+        CPUState *cpu;
+
+        if (!mem || mem->busy_until || !deadline) {
+            error_setg(errp, "dgl-node: invalid busy memory in snapshot");
+            return false;
+        }
+        dgl_memory_set_busy(mem, deadline);
+        CPU_FOREACH(cpu) {
+            assert(cpu->cpu_index < DGL_MAX_CPUS);
+            uint32_t bit = 1U << cpu->cpu_index;
+            if ((waiting & bit) && !qatomic_read(&cpu->memory_stall)) {
+                qatomic_set(&cpu->memory_stall, &mem->writes->mr);
+                waiting &= ~bit;
+            }
+        }
+        if (waiting) {
+            error_setg(errp, "dgl-node: invalid stalled CPU in snapshot");
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool dgl_state_save(QEMUFile *f, void *pv, size_t size, const VMStateField *field,
                            JSONWriter *vmdesc, Error **errp)
 {
@@ -103,6 +173,7 @@ static bool dgl_state_save(QEMUFile *f, void *pv, size_t size, const VMStateFiel
     for (unsigned i = 0; i < s->num_armv7m; i++) {
         qemu_put_be64(f, clock_get(s->cpu_clocks[i]));
     }
+    dgl_save_busy_memories(s, f);
     return true;
 }
 
@@ -173,6 +244,9 @@ static bool dgl_state_load(QEMUFile *f, void *pv, size_t size, const VMStateFiel
         }
     }
 
+    if (version >= 4 && !dgl_load_busy_memories(s, f, errp)) {
+        return false;
+    }
     if (qemu_file_get_error(f)) {
         error_setg(errp, "dgl-node: cannot read the bridge state");
         return false;

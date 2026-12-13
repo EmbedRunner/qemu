@@ -559,6 +559,8 @@ struct CPUState {
     int cluster_index;
     uint32_t tcg_cflags;
     uint32_t halted;
+    /* A device has stalled a load or instruction fetch. Access atomically. */
+    MemoryRegion *memory_stall;
     int32_t exception_index;
 
     bool vcpu_dirty;

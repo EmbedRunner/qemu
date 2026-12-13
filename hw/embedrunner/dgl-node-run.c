@@ -1,6 +1,7 @@
 /* Runtime, MMIO and event delivery. SPDX-License-Identifier: GPL-2.0-or-later */
 #include "qemu/osdep.h"
 #include "qapi/error.h"
+#include "qemu/bswap.h"
 #include "qemu/error-report.h"
 #include "qemu/main-loop.h"
 #include "qemu/rcu.h"
@@ -116,8 +117,18 @@ static MemTxResult dgl_proxy_read(void *opaque, hwaddr offset, uint64_t *value,
                                   unsigned size, MemTxAttrs attrs)
 {
     DglProxyRegion *r = opaque;
+
+    if (memory_region_is_rom_device_view(&r->mr)) {
+        /*
+         * Host accesses and a TLB entry being refreshed after release can
+         * still reach the callback. CPU loads are gated in the TCG path.
+         */
+        const uint8_t *backing = memory_region_get_ram_ptr(&r->mr);
+        *value = ldn_le_p(backing + offset, size);
+        return MEMTX_OK;
+    }
     *value = 0;
-    return dgl_proxy_access(r, offset - r->offset, value, size, false);
+    return dgl_proxy_access(r, offset, value, size, false);
 }
 
 static MemTxResult dgl_proxy_write(void *opaque, hwaddr offset, uint64_t value,
@@ -596,6 +607,42 @@ static void dgl_invalidate_live(uint64_t addr, uint64_t len)
 #endif
 }
 
+DglMemory *dgl_managed_memory_at(DglNodeMachineState *s, uint64_t base)
+{
+    GHashTableIter it;
+    gpointer value;
+
+    g_hash_table_iter_init(&it, s->memories);
+    while (g_hash_table_iter_next(&it, NULL, &value)) {
+        DglMemory *mem = value;
+        if (mem->writes && mem->base == base) {
+            return mem;
+        }
+    }
+    return NULL;
+}
+
+void dgl_memory_set_busy(DglMemory *mem, uint64_t deadline)
+{
+#ifdef CONFIG_TCG
+    bool newly_busy = deadline && !mem->busy_until;
+#endif
+
+    mem->busy_until = deadline;
+    memory_region_rom_device_set_read_stalled(&mem->writes->mr, deadline != 0);
+#ifdef CONFIG_TCG
+    if (newly_busy) {
+        /*
+         * Break existing TB chains to this memory. Both physical and alias
+         * fetches use the same RAM block and offset.
+         */
+        ram_addr_t first = memory_region_get_ram_addr(&mem->writes->mr) +
+                           mem->writes->offset;
+        tb_invalidate_phys_range(NULL, first, first + mem->size - 1);
+    }
+#endif
+}
+
 static void dgl_set_cpu_clock(DglNodeMachineState *s, uint32_t cpu, uint64_t hz)
 {
     uint64_t period = CLOCK_PERIOD_FROM_HZ(hz);
@@ -643,6 +690,18 @@ static bool dgl_apply_event(DglNodeMachineState *s, const DglEvent *ev)
         }
         qemu_irq_pulse(irq);
         break;
+    case DGL_EV_MEMORY_BUSY: {
+        DglMemory *mem = dgl_managed_memory_at(s, ev->addr);
+        if (!mem || !tcg_enabled()) {
+            error_report("dgl-node: invalid managed memory busy event for 0x%"
+                         PRIx64, ev->addr);
+            qemu_system_shutdown_request_with_code(SHUTDOWN_CAUSE_HOST_ERROR,
+                                                   EXIT_FAILURE);
+            return false;
+        }
+        dgl_memory_set_busy(mem, ev->time_ns);
+        break;
+    }
     case DGL_EV_SET_CPU_CLOCK:
         dgl_set_cpu_clock(s, ev->line, ev->clock_hz);
         break;

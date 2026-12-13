@@ -94,7 +94,8 @@ bool cpu_thread_is_idle(CPUState *cpu)
     if (cpu_is_stopped(cpu)) {
         return true;
     }
-    if (!cpu->halted || cpu_has_work(cpu)) {
+    if (!qatomic_read(&cpu->memory_stall) &&
+        (!cpu->halted || cpu_has_work(cpu))) {
         return false;
     }
     if (cpus_accel->cpu_thread_is_idle) {

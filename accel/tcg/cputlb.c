@@ -1935,6 +1935,16 @@ static uint64_t int_ld_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
                                 int mmu_idx, MMUAccessType type, uintptr_t ra,
                                 MemoryRegion *mr, hwaddr mr_offset)
 {
+    if (unlikely(mr->rom_device_read_stalled)) {
+        /*
+         * Retry this instruction once the device releases the read. The
+         * CPU is idle meanwhile, so the virtual device timer keeps running.
+         * Instruction translation uses ra == 0 and has not advanced the PC.
+         */
+        qatomic_set(&cpu->memory_stall, mr);
+        cpu->exception_index = EXCP_HALTED;
+        cpu_loop_exit_restore(cpu, ra);
+    }
     do {
         MemOp this_mop;
         unsigned this_size;

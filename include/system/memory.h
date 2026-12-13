@@ -570,6 +570,7 @@ struct MemoryRegion {
     bool nonvolatile;
     bool rom_device;
     bool rom_device_view;
+    bool rom_device_read_stalled;
     bool flush_coalesced_mmio;
     bool lockless_io;
     bool unmergeable;
@@ -1980,6 +1981,12 @@ void memory_region_set_nonvolatile(MemoryRegion *mr, bool nonvolatile);
  * @romd_mode: %true to put the region into ROMD mode
  */
 void memory_region_rom_device_set_romd(MemoryRegion *mr, bool romd_mode);
+
+/*
+ * Gate CPU reads and instruction fetches on a ROM device view. BQL held.
+ * On assertion the caller must invalidate translated code in the view.
+ */
+void memory_region_rom_device_set_read_stalled(MemoryRegion *mr, bool stalled);
 
 /**
  * memory_region_set_coalescing: Enable memory coalescing for the region.

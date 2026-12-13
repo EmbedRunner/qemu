@@ -32,6 +32,7 @@ typedef struct DglMemory {
     uint64_t size;
     bool read_only;
     struct DglProxyRegion *writes;
+    uint64_t busy_until;         /* zero unless held by the native model */
 } DglMemory;
 
 struct DglNodeMachineState {
@@ -150,6 +151,8 @@ void dgl_set_properties(Object *obj, QDict *props, const char *path);
 
 /* Applies one frame from the core (BQL held); see dgl_link.h DglApplyFn. */
 void dgl_node_apply(DglNodeMachineState *s, const DglEvent *ev);
+DglMemory *dgl_managed_memory_at(DglNodeMachineState *s, uint64_t base);
+void dgl_memory_set_busy(DglMemory *mem, uint64_t deadline);
 
 /* ---- UART crossings (dgl-uart.c) ------------------------------------------ */
 

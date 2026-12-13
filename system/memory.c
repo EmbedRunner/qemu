@@ -35,6 +35,8 @@
 #include "qemu/accel.h"
 #include "accel/accel-ops.h"
 #include "hw/core/boards.h"
+#include "hw/core/cpu.h"
+#include "system/cpus.h"
 #include "migration/vmstate.h"
 #include "system/address-spaces.h"
 
@@ -2426,6 +2428,28 @@ void memory_region_rom_device_set_romd(MemoryRegion *mr, bool romd_mode)
         mr->romd_mode = romd_mode;
         memory_region_update_pending |= mr->enabled;
         memory_region_transaction_commit();
+    }
+}
+
+void memory_region_rom_device_set_read_stalled(MemoryRegion *mr, bool stalled)
+{
+    CPUState *cpu;
+
+    assert(bql_locked());
+    assert(memory_region_is_rom_device_view(mr));
+    if (mr->rom_device_read_stalled == stalled) {
+        return;
+    }
+
+    mr->rom_device_read_stalled = stalled;
+    memory_region_rom_device_set_romd(mr, !stalled);
+    if (!stalled) {
+        CPU_FOREACH(cpu) {
+            if (qatomic_read(&cpu->memory_stall) == mr) {
+                qatomic_set(&cpu->memory_stall, NULL);
+                qemu_cpu_kick(cpu);
+            }
+        }
     }
 }
 
