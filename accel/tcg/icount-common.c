@@ -304,6 +304,15 @@ void icount_start_warp_timer(void)
         return;
     }
 
+    /*
+     * A subsystem reset stops the vCPU before the main loop handles the
+     * request. Do not treat this transient stop as a guest idle interval.
+     * Warping here could deliver a later time grant or pause before reset.
+     */
+    if (qemu_reset_requested_get() == SHUTDOWN_CAUSE_SUBSYSTEM_RESET) {
+        return;
+    }
+
     if (replay_mode != REPLAY_MODE_PLAY) {
         if (!all_cpu_threads_idle()) {
             return;

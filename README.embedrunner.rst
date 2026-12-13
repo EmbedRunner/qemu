@@ -58,3 +58,5 @@ Cortex-M qualification and controlled memory (D-130 tracking rule):
   after the native release event. Save the pending stalls in snapshots.
 * DGL-195.1.31.7.3, D-162 integration, Cortex-M warm-reset input.
   Reuse the subsystem reset path after the native reset controller's pulse.
+* DGL-195.1.31.7.3, D-162 integration, warm reset under icount.
+  Service the queued subsystem reset before idle clock advancement.
