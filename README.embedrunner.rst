@@ -60,3 +60,5 @@ Cortex-M qualification and controlled memory (D-130 tracking rule):
   Reuse the subsystem reset path after the native reset controller's pulse.
 * DGL-195.1.31.7.3, D-162 integration, warm reset under icount.
   Service the queued subsystem reset before idle clock advancement.
+* DGL-195.1.31.7.1, D-161 CPU exception, snapshot validation.
+  Accept the reset value of MPU_RNR on an M-profile CPU with no MPU.

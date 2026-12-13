@@ -593,6 +593,10 @@ static bool pmsav7_rgnr_vmstate_validate(void *opaque, int version_id)
 {
     ARMCPU *cpu = opaque;
 
+    /* An M-profile CPU without an MPU retains only the reset value. */
+    if (!cpu->pmsav7_dregion && arm_feature(&cpu->env, ARM_FEATURE_M)) {
+        return cpu->env.pmsav7.rnr[M_REG_NS] == 0;
+    }
     return cpu->env.pmsav7.rnr[M_REG_NS] < cpu->pmsav7_dregion;
 }
 
