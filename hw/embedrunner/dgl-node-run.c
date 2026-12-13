@@ -49,6 +49,7 @@
 
 
 #define DGL_EVENT_POLL_MS 100
+#define DGL_BOOT_MAP_TIMEOUT_MS 5000
 
 /* ---- MMIO proxy regions --------------------------------------------------- */
 
@@ -332,11 +333,35 @@ void dgl_machine_reset(MachineState *machine, ResetType type)
     if (s->link && !s->event_thread_started) {
         DglEvent ev;
 
-        /* Apply the core's cold-reset effects before any vCPU can run. */
-        while (dgl_link_wait_event(s->link, &ev, 0) == 1) {
-            if (!dgl_apply_event(s, &ev)) {
+        bool require_boot_map = s->has_system_rom &&
+                                !runstate_check(RUN_STATE_INMIGRATE);
+        int64_t deadline = g_get_monotonic_time() +
+                           DGL_BOOT_MAP_TIMEOUT_MS * G_TIME_SPAN_MILLISECOND;
+
+        /*
+         * On a cold selectable boot, BootMap follows the initial effects.
+         * The producer may be refilling the ring while we drain it. Incoming
+         * migration instead restores the map together with the CPU state.
+         */
+        for (;;) {
+            uint32_t wait_ms = 0;
+
+            if (require_boot_map && !s->boot_memory) {
+                int64_t remaining = deadline - g_get_monotonic_time();
+                if (remaining <= 0) {
+                    break;
+                }
+                wait_ms = DIV_ROUND_UP(remaining, G_TIME_SPAN_MILLISECOND);
+            }
+            if (dgl_link_wait_event(s->link, &ev, wait_ms) != 1) {
                 break;
             }
+            if (!dgl_apply_event(s, &ev)) {
+                return; /* The core requested shutdown during reset. */
+            }
+        }
+        if (require_boot_map && !s->boot_memory) {
+            dgl_desc_fail("the core did not supply the cold boot map");
         }
         if (s->boot_memory) {
             /*

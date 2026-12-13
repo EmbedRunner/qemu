@@ -264,6 +264,9 @@ static void dgl_build_memories(DglNodeMachineState *s, MachineState *machine, QD
         mem->size = size;
         mem->read_only = read_only;
         mem->physical = mr;
+        if (qdict_haskey(m, "system_rom")) {
+            s->has_system_rom |= dgl_desc_bool(m, "system_rom", path);
+        }
         if (!g_hash_table_insert(s->memories, g_strdup(path), mem)) {
             dgl_desc_fail("%s: duplicate memory path", path);
         }

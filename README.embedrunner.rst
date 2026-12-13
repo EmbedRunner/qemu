@@ -71,3 +71,6 @@ Cortex-M qualification and controlled memory (D-130 tracking rule):
   Select Cortex-M reset vectors and the zero alias from the native event.
   Preserve boot memory across resets, fault managed CPU reads when requested,
   and restore the active map and read policy from snapshots.
+* DGL-195.1.31.2.1, D-162 integration, cold boot ordering.
+  Wait for the native boot map before running a selectable boot. Incoming
+  migration restores its saved boot map without waiting for cold effects.
