@@ -38,3 +38,15 @@ of this QEMU tree. The vendored ``hw/embedrunner/dgl_link.h`` and the SDK
 static library use the MIT option of their MIT OR Apache-2.0 license when
 linked into QEMU. The header and reset ROM use the MIT and Apache-2.0
 license texts included in ``firmware/imx6q-disk``.
+
+Patch inventory
+---------------
+
+Cortex-M qualification and controlled memory (D-130 tracking rule):
+
+* DGL-195.1.31.1.1 and .7.1, D-161 CPU exception, 5d020b8853.
+  Respect implemented priority bits and an absent MPU.
+* DGL-195.1.31.1.2, D-161 CPU exception, 7db3368b4b.
+  Include partial interrupt blocks in ICTR.
+* DGL-195.1.31.7.2, D-162 integration, 4a9b02128d.
+  Use the protocol 13 header for controlled memory events.
