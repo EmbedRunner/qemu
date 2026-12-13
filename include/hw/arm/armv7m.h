@@ -59,6 +59,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(ARMv7MState, ARMV7M)
  * + Property "mpu-s-regions": number of Secure MPU regions (default is
  *   whatever the default for the CPU is; must currently be set to the same
  *   value as mpu-ns-regions if the CPU implements the Security Extension)
+ * + Property "cpuid-revision": CPUID variant and revision nibbles (default
+ *   is the CPU model value)
+ * + Property "systick-calib": fixed SysTick CALIB value for each bank
+ *   (default is calculated from refclk)
  * + Clock input "refclk" is the external reference clock for the systick timers
  * + Clock input "cpuclk" is the main CPU clock
  */
@@ -104,6 +108,8 @@ struct ARMv7MState {
     uint32_t init_nsvtor;
     uint32_t mpu_ns_regions;
     uint32_t mpu_s_regions;
+    uint32_t cpuid_revision;
+    uint32_t systick_calib;
     bool enable_bitband;
     bool start_powered_off;
     bool vfp;

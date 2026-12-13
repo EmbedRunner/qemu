@@ -74,3 +74,7 @@ Cortex-M qualification and controlled memory (D-130 tracking rule):
 * DGL-195.1.31.2.1, D-162 integration, cold boot ordering.
   Wait for the native boot map before running a selectable boot. Incoming
   migration restores its saved boot map without waiting for cold effects.
+* DGL-195.1.31.1.7, D-161 CPU properties, CPUID and SysTick calibration.
+  An armv7m container can specify the CPUID variant and revision nibbles
+  and a fixed SysTick CALIB value. Unset properties retain the CPU model's
+  CPUID and derive CALIB from the reference clock.

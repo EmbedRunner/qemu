@@ -295,6 +295,16 @@ static void armv7m_realize(DeviceState *dev, Error **errp)
         return;
     }
 
+    if (s->cpuid_revision != UINT_MAX && s->cpuid_revision > UINT8_MAX) {
+        error_setg(errp, "armv7m: cpuid-revision must be an 8-bit value");
+        return;
+    }
+    if (s->systick_calib != UINT_MAX &&
+        (s->systick_calib & ~SYSTICK_CALIB_MASK)) {
+        error_setg(errp, "armv7m: systick-calib sets reserved CALIB bits");
+        return;
+    }
+
     memory_region_add_subregion_overlap(&s->container, 0, s->board_memory, -1);
 
     s->cpu = ARM_CPU(object_new_with_props(s->cpu_type, OBJECT(s), "cpu",
@@ -352,6 +362,14 @@ static void armv7m_realize(DeviceState *dev, Error **errp)
                                       s->mpu_ns_regions, errp)) {
             return;
         }
+    }
+
+    if (s->cpuid_revision != UINT_MAX) {
+        uint64_t midr = s->cpu->midr;
+
+        midr = FIELD_DP64(midr, MIDR_EL1, VARIANT, s->cpuid_revision >> 4);
+        s->cpu->midr = FIELD_DP64(midr, MIDR_EL1, REVISION,
+                                  s->cpuid_revision & 0xf);
     }
 
     /*
@@ -465,6 +483,7 @@ static void armv7m_realize(DeviceState *dev, Error **errp)
                               s->refclk);
     }
     qdev_connect_clock_in(DEVICE(&s->systick[M_REG_NS]), "cpuclk", s->cpuclk);
+    s->systick[M_REG_NS].calib = s->systick_calib;
     if (!sysbus_realize(SYS_BUS_DEVICE(&s->systick[M_REG_NS]), errp)) {
         return;
     }
@@ -487,6 +506,7 @@ static void armv7m_realize(DeviceState *dev, Error **errp)
         qdev_connect_clock_in(DEVICE(&s->systick[M_REG_S]), "cpuclk",
                               s->cpuclk);
 
+        s->systick[M_REG_S].calib = s->systick_calib;
         if (!sysbus_realize(SYS_BUS_DEVICE(&s->systick[M_REG_S]), errp)) {
             return;
         }
@@ -564,6 +584,8 @@ static const Property armv7m_properties[] = {
     DEFINE_PROP_BOOL("dsp", ARMv7MState, dsp, true),
     DEFINE_PROP_UINT32("mpu-ns-regions", ARMv7MState, mpu_ns_regions, UINT_MAX),
     DEFINE_PROP_UINT32("mpu-s-regions", ARMv7MState, mpu_s_regions, UINT_MAX),
+    DEFINE_PROP_UINT32("cpuid-revision", ARMv7MState, cpuid_revision, UINT_MAX),
+    DEFINE_PROP_UINT32("systick-calib", ARMv7MState, systick_calib, UINT_MAX),
 };
 
 static const VMStateDescription vmstate_armv7m = {

@@ -19,6 +19,12 @@
 
 #define TYPE_SYSTICK "armv7m_systick"
 
+#define SYSTICK_CALIB_NOREF (1U << 31)
+#define SYSTICK_CALIB_SKEW (1U << 30)
+#define SYSTICK_CALIB_TENMS ((1U << 24) - 1)
+#define SYSTICK_CALIB_MASK \
+    (SYSTICK_CALIB_NOREF | SYSTICK_CALIB_SKEW | SYSTICK_CALIB_TENMS)
+
 OBJECT_DECLARE_SIMPLE_TYPE(SysTickState, SYSTICK)
 
 /*
@@ -37,6 +43,7 @@ struct SysTickState {
     SysBusDevice parent_obj;
     /*< public >*/
 
+    uint32_t calib; /* UINT_MAX derives calibration from refclk. */
     uint32_t control;
     uint32_t reload;
     int64_t tick;

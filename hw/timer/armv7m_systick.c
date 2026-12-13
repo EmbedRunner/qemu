@@ -26,10 +26,6 @@
 #define SYSTICK_CLKSOURCE (1 << 2)
 #define SYSTICK_COUNTFLAG (1 << 16)
 
-#define SYSCALIB_NOREF (1U << 31)
-#define SYSCALIB_SKEW (1U << 30)
-#define SYSCALIB_TENMS ((1U << 24) - 1)
-
 static void systick_set_period_from_clock(SysTickState *s)
 {
     /*
@@ -94,31 +90,25 @@ static MemTxResult systick_read(void *opaque, hwaddr addr, uint64_t *data,
         val = ptimer_get_count(s->ptimer);
         break;
     case 0xc: /* SysTick Calibration Value.  */
-        /*
-         * In real hardware it is possible to make this register report
-         * a different value from what the reference clock is actually
-         * running at. We don't model that (which usually happens due
-         * to integration errors in the real hardware) and instead always
-         * report the theoretical correct value as described in the
-         * knowledgebase article at
-         * https://developer.arm.com/documentation/ka001325/latest
-         * If necessary, we could implement an extra QOM property on this
-         * device to force the STCALIB value to something different from
-         * the "correct" value.
-         */
+        /* A board may supply a fixed value independent of the clock. */
+        if (s->calib != UINT_MAX) {
+            val = s->calib;
+            break;
+        }
+        /* Derive the default as in Arm's knowledgebase article KA001325. */
         if (!clock_has_source(s->refclk)) {
-            val = SYSCALIB_NOREF;
+            val = SYSTICK_CALIB_NOREF;
             break;
         }
         if (!clock_is_enabled(s->refclk)) {
-            val = SYSCALIB_SKEW;
+            val = SYSTICK_CALIB_SKEW;
             break;
         }
         val = clock_ns_to_ticks(s->refclk, 10 * SCALE_MS) - 1;
-        val &= SYSCALIB_TENMS;
+        val &= SYSTICK_CALIB_TENMS;
         if (clock_ticks_to_ns(s->refclk, val + 1) != 10 * SCALE_MS) {
             /* report that tick count does not yield exactly 10ms */
-            val |= SYSCALIB_SKEW;
+            val |= SYSTICK_CALIB_SKEW;
         }
         break;
     default:
@@ -261,6 +251,7 @@ static void systick_instance_init(Object *obj)
     SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
     SysTickState *s = SYSTICK(obj);
 
+    s->calib = UINT_MAX;
     memory_region_init_io(&s->iomem, obj, &systick_ops, s, "systick", 0xe0);
     sysbus_init_mmio(sbd, &s->iomem);
     sysbus_init_irq(sbd, &s->irq);
