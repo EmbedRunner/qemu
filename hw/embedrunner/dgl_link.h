@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define DGL_LINK_PROTOCOL_VERSION 12
+#define DGL_LINK_PROTOCOL_VERSION 13
 
 typedef struct DglLink DglLink;
 
@@ -33,6 +33,7 @@ typedef enum DglEventKind {
     DGL_EV_UART_RX = 8,        /* line = crossing: deliver data[0..len] to its UART (v5) */
     DGL_EV_INVALIDATE_RANGE = 10, /* addr, range_len, token */
     DGL_EV_TIME_GRANT = 9,     /* time_ns: run until this virtual time (v5, lockstep) */
+    DGL_EV_MEMORY_BUSY = 12,    /* addr = memory base, time_ns = deadline or 0 to release (v13) */
     DGL_EV_SET_CPU_CLOCK = 11,   /* line = CPU index, clock_hz (v12) */
 } DglEventKind;
 
@@ -59,7 +60,7 @@ typedef struct DglEvent {
 /*
  * Applies one frame the core sent with a reply (DGL_EV_SET_IRQ, DGL_EV_PULSE_IRQ,
  * DGL_EV_SCHEDULE_TIMER, DGL_EV_CANCEL_TIMER, DGL_EV_PAUSE, DGL_EV_UART_RX,
- * DGL_EV_TIME_GRANT, DGL_EV_SET_CPU_CLOCK), in the calling thread, before the call
+ * DGL_EV_TIME_GRANT, DGL_EV_SET_CPU_CLOCK, DGL_EV_MEMORY_BUSY), in the calling thread, before the call
  * that received it returns
  * (protocol v3). The bridge calls these with the BQL held.
  */
