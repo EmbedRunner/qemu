@@ -2649,7 +2649,8 @@ void HELPER(v7m_msr)(CPUARMState *env, uint32_t maskreg, uint32_t val)
             if (!env->v7m.secure) {
                 return;
             }
-            env->v7m.basepri[M_REG_NS] = val & 0xff;
+            env->v7m.basepri[M_REG_NS] =
+                armv7m_nvic_mask_priority(env->nvic, val);
             return;
         case 0x93: /* FAULTMASK_NS */
             if (!arm_feature(env, ARM_FEATURE_M_MAIN)) {
@@ -2752,13 +2753,14 @@ void HELPER(v7m_msr)(CPUARMState *env, uint32_t maskreg, uint32_t val)
         if (!arm_feature(env, ARM_FEATURE_M_MAIN)) {
             goto bad_reg;
         }
-        env->v7m.basepri[env->v7m.secure] = val & 0xff;
+        env->v7m.basepri[env->v7m.secure] =
+            armv7m_nvic_mask_priority(env->nvic, val);
         break;
     case 18: /* BASEPRI_MAX */
         if (!arm_feature(env, ARM_FEATURE_M_MAIN)) {
             goto bad_reg;
         }
-        val &= 0xff;
+        val = armv7m_nvic_mask_priority(env->nvic, val);
         if (val != 0 && (val < env->v7m.basepri[env->v7m.secure]
                          || env->v7m.basepri[env->v7m.secure] == 0)) {
             env->v7m.basepri[env->v7m.secure] = val;

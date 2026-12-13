@@ -84,6 +84,9 @@ struct NVICState {
 };
 
 /* Interface between CPU and Interrupt controller.  */
+/* Clear the unimplemented bits of a programmable priority. */
+uint8_t armv7m_nvic_mask_priority(NVICState *s, uint8_t prio);
+
 /**
  * armv7m_nvic_set_pending: mark the specified exception as pending
  * @s: the NVIC

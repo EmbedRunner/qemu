@@ -468,6 +468,11 @@ static void nvic_lockup(NVICState *s)
     cpu_interrupt(cs, CPU_INTERRUPT_HALT);
 }
 
+uint8_t armv7m_nvic_mask_priority(NVICState *s, uint8_t prio)
+{
+    return prio & MAKE_64BIT_MASK(8 - s->num_prio_bits, s->num_prio_bits);
+}
+
 /* caller must call nvic_irq_update() after this.
  * secure indicates the bank to use for banked exceptions (we assert if
  * we are passed secure=true for a non-banked exception).
@@ -477,7 +482,7 @@ static void set_prio(NVICState *s, unsigned irq, bool secure, uint8_t prio)
     assert(irq > ARMV7M_EXCP_NMI); /* only use for configurable prios */
     assert(irq < s->num_irq);
 
-    prio &= MAKE_64BIT_MASK(8 - s->num_prio_bits, s->num_prio_bits);
+    prio = armv7m_nvic_mask_priority(s, prio);
 
     if (secure) {
         assert(exc_is_banked(irq));
@@ -1402,7 +1407,7 @@ static uint32_t nvic_readl(NVICState *s, uint32_t offset, MemTxAttrs attrs)
         /* Unified MPU; if the MPU is not present this value is zero */
         return cpu->pmsav7_dregion << 8;
     case 0xd94: /* MPU_CTRL */
-        return cpu->env.v7m.mpu_ctrl[attrs.secure];
+        return cpu->has_mpu ? cpu->env.v7m.mpu_ctrl[attrs.secure] : 0;
     case 0xd98: /* MPU_RNR */
         return cpu->env.pmsav7.rnr[attrs.secure];
     case 0xd9c: /* MPU_RBAR */
@@ -1894,6 +1899,9 @@ static void nvic_writel(NVICState *s, uint32_t offset, uint32_t value,
     case 0xd90: /* MPU_TYPE */
         return; /* RO */
     case 0xd94: /* MPU_CTRL */
+        if (!cpu->has_mpu) {
+            return;
+        }
         if ((value &
              (R_V7M_MPU_CTRL_HFNMIENA_MASK | R_V7M_MPU_CTRL_ENABLE_MASK))
             == R_V7M_MPU_CTRL_HFNMIENA_MASK) {
@@ -1907,6 +1915,9 @@ static void nvic_writel(NVICState *s, uint32_t offset, uint32_t value,
         tlb_flush(CPU(cpu));
         break;
     case 0xd98: /* MPU_RNR */
+        if (!cpu->has_mpu) {
+            return;
+        }
         if (value >= cpu->pmsav7_dregion) {
             qemu_log_mask(LOG_GUEST_ERROR, "MPU region out of range %"
                           PRIu32 "/%" PRIu32 "\n",
