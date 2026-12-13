@@ -1372,6 +1372,7 @@ static bool v7m_push_stack(ARMCPU *cpu)
 
 static void do_v7m_exception_exit(ARMCPU *cpu)
 {
+    CPUState *cs = CPU(cpu);
     CPUARMState *env = &cpu->env;
     uint32_t excret;
     uint32_t xpsr, xpsr_mask;
@@ -1917,6 +1918,14 @@ static void do_v7m_exception_exit(ARMCPU *cpu)
     /* Exception return sets the event register (ARM ARM R_BPBR) */
     env->event_register = true;
     qemu_log_mask(CPU_LOG_INT, "...successful exception return\n");
+
+    if (cpu->m_sleep_prepare && !return_to_handler &&
+        (env->v7m.scr[M_REG_NS] & R_V7M_SCR_SLEEPONEXIT_MASK) &&
+        !cpu_has_work(cs) && cpu->m_sleep_prepare(cpu->m_sleep_opaque, false)) {
+        /* Halt before executing the first instruction back in Thread mode. */
+        env->halt_reason = HALT_WFI;
+        cpu_interrupt(cs, CPU_INTERRUPT_HALT);
+    }
 }
 
 static bool do_v7m_function_return(ARMCPU *cpu)

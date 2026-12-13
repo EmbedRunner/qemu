@@ -162,6 +162,13 @@ static bool arm_cpu_has_work(CPUState *cs)
         return false;
     }
 
+    if (cpu->m_sleep_held && qatomic_read(cpu->m_sleep_held)) {
+        return false;
+    }
+    if (cpu->m_sleep_released && qatomic_read(cpu->m_sleep_released)) {
+        return true;
+    }
+
     /*
      * A wake-up event should only wake us if we are halted on a WFE
      */
@@ -900,6 +907,9 @@ bool arm_cpu_exec_halt(CPUState *cs)
         ARMCPU *cpu = ARM_CPU(cs);
         if (cpu->wfxt_timer) {
             timer_del(cpu->wfxt_timer);
+        }
+        if (cpu->m_sleep_released) {
+            qatomic_set(cpu->m_sleep_released, false);
         }
         /* clear the halt reason */
         cpu->env.halt_reason = NOT_HALTED;

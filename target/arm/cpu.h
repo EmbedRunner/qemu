@@ -1041,6 +1041,12 @@ struct ArchCPU {
     uint32_t m_reset_vector_address;
     bool m_reset_vector_address_set;
 
+    /* Optional M-profile wait handshake with the system power controller. */
+    bool (*m_sleep_prepare)(void *opaque, bool wfe);
+    void *m_sleep_opaque;
+    bool *m_sleep_held;
+    bool *m_sleep_released;
+
     /* [QEMU_]KVM_ARM_TARGET_* constant for this CPU, or
      * QEMU_KVM_ARM_TARGET_NONE if the kernel doesn't support this CPU type.
      */

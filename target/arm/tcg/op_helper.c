@@ -403,6 +403,12 @@ void HELPER(wfi)(CPUARMState *env, uint32_t insn_len)
                         target_el);
     }
 
+    ARMCPU *cpu = env_archcpu(env);
+    if (cpu->m_sleep_prepare &&
+        !cpu->m_sleep_prepare(cpu->m_sleep_opaque, false)) {
+        return;
+    }
+
     env->halt_reason = HALT_WFI;
     cs->exception_index = EXCP_HLT;
     cs->halted = 1;
@@ -633,6 +639,11 @@ void HELPER(wfe)(CPUARMState *env, uint32_t insn_len)
         if (next_event > 0) {
             timer_mod(cpu->wfxt_timer, next_event);
         }
+    }
+
+    if (cpu->m_sleep_prepare &&
+        !cpu->m_sleep_prepare(cpu->m_sleep_opaque, true)) {
+        return;
     }
 
     env->halt_reason = HALT_WFE;

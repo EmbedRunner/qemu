@@ -63,6 +63,13 @@ OBJECT_DECLARE_SIMPLE_TYPE(ARMv7MState, ARMV7M)
  *   is the CPU model value)
  * + Property "systick-calib": fixed SysTick CALIB value for each bank
  *   (default is calculated from refclk)
+ * + Property "enable-sleep-signals": enable GPIO sleep-controller handoff.
+ *   Outputs "deep-wfi" and "deep-wfe" request deep sleep by pulsing high.
+ *   The CPU remains held until input "sleep-hold" goes low or a pulse on
+ *   "sleep-cancel" vetoes the request.
+ *   Input "event" delivers an event without interrupting the CPU.
+ *   The "wake-irq" inputs act as NVIC inputs that can additionally qualify
+ *   wakeup and pulse the "wake-irq-qualified" output, as can "event".
  * + Clock input "refclk" is the external reference clock for the systick timers
  * + Clock input "cpuclk" is the main CPU clock
  */
@@ -99,6 +106,17 @@ struct ARMv7MState {
     Clock *refclk;
     Clock *cpuclk;
 
+    /* Optional sleep-controller handoff. */
+    qemu_irq deep_wfi;
+    qemu_irq deep_wfe;
+    qemu_irq wake_qualified;
+    QEMUTimer *wake_timer;
+    uint8_t sleep_wait;
+    uint8_t sleep_halt_reason;
+    bool sleep_held;
+    bool sleep_released;
+    bool wake_reported;
+
     /* Properties */
     char *cpu_type;
     /* MemoryRegion the board provides to us (with its devices, RAM, etc) */
@@ -111,6 +129,7 @@ struct ARMv7MState {
     uint32_t cpuid_revision;
     uint32_t systick_calib;
     bool enable_bitband;
+    bool enable_sleep_signals;
     bool start_powered_off;
     bool vfp;
     bool dsp;

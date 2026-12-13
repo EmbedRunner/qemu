@@ -1707,12 +1707,14 @@ static void nvic_writel(NVICState *s, uint32_t offset, uint32_t value,
         if (!arm_feature(&cpu->env, ARM_FEATURE_V7)) {
             goto bad_offset;
         }
-        /* We don't implement deep-sleep so these bits are RAZ/WI.
-         * The other bits in the register are banked.
-         * QEMU's implementation ignores SLEEPONEXIT, which
-         * is architecturally permitted.
+        /*
+         * SLEEPDEEP is RAZ/WI on machines without a sleep controller.
+         * SLEEPDEEPS is unsupported. SCR fields are banked.
          */
-        value &= ~(R_V7M_SCR_SLEEPDEEP_MASK | R_V7M_SCR_SLEEPDEEPS_MASK);
+        value &= ~R_V7M_SCR_SLEEPDEEPS_MASK;
+        if (!cpu->m_sleep_prepare) {
+            value &= ~R_V7M_SCR_SLEEPDEEP_MASK;
+        }
         cpu->env.v7m.scr[attrs.secure] = value;
         break;
     case 0xd14: /* Configuration Control.  */

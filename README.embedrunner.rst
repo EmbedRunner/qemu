@@ -81,3 +81,8 @@ Cortex-M qualification and controlled memory (D-130 tracking rule):
 * Cortex-M RUN input ordering.
   Apply the initial hold together with cold boot vectors before execution,
   and recheck the hold before a queued CPU release.
+* Cortex-M sleep handoff.
+  The opt-in Armv7M sleep interface makes SCR.SLEEPDEEP writable and exposes
+  wait entry, context hold, event delivery and nominated NVIC wake inputs
+  through GPIO lines. The power controller chooses clocks and wake policy.
+  The wait and pending wake state are migrated with the CPU container.
