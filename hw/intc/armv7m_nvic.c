@@ -1047,7 +1047,8 @@ static uint32_t nvic_readl(NVICState *s, uint32_t offset, MemTxAttrs attrs)
         if (!arm_feature(&cpu->env, ARM_FEATURE_V7)) {
             goto bad_offset;
         }
-        return ((s->num_irq - NVIC_FIRST_IRQ) / 32) - 1;
+        /* INTLINESNUM encodes groups of 32 IRQs, with 0 for 0-32. */
+        return MAX(DIV_ROUND_UP(s->num_irq - NVIC_FIRST_IRQ, 32), 1U) - 1;
     case 0xc: /* CPPWR */
         if (!arm_feature(&cpu->env, ARM_FEATURE_V8)) {
             goto bad_offset;
