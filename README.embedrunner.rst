@@ -62,3 +62,6 @@ Cortex-M qualification and controlled memory (D-130 tracking rule):
   Service the queued subsystem reset before idle clock advancement.
 * DGL-195.1.31.7.1, D-161 CPU exception, snapshot validation.
   Accept the reset value of MPU_RNR on an M-profile CPU with no MPU.
+* DGL-195.1.31.7.2, D-162 integration, paused flash access.
+  Inhibit virtual-time warp during a pending VM stop so snapshots retain
+  a stalled fetch and its scheduled completion at the requested time.

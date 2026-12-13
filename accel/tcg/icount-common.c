@@ -305,11 +305,12 @@ void icount_start_warp_timer(void)
     }
 
     /*
-     * A subsystem reset stops the vCPU before the main loop handles the
-     * request. Do not treat this transient stop as a guest idle interval.
-     * Warping here could deliver a later time grant or pause before reset.
+     * Neither a pending reset nor a stop at a virtual timer boundary
+     * permits a warp. A halted or stalled CPU can otherwise skip past
+     * the requested boundary before the main loop processes the request.
      */
-    if (qemu_reset_requested_get() == SHUTDOWN_CAUSE_SUBSYSTEM_RESET) {
+    if (qemu_reset_requested_get() == SHUTDOWN_CAUSE_SUBSYSTEM_RESET ||
+        qemu_vmstop_pending()) {
         return;
     }
 

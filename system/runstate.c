@@ -277,6 +277,13 @@ StatusInfo *qmp_query_status(Error **errp)
     return info;
 }
 
+/* Observe a pending stop without consuming the main loop's request. */
+bool qemu_vmstop_pending(void)
+{
+    QEMU_LOCK_GUARD(&vmstop_lock);
+    return vmstop_requested < RUN_STATE__MAX;
+}
+
 bool qemu_vmstop_requested(RunState *r)
 {
     qemu_mutex_lock(&vmstop_lock);
