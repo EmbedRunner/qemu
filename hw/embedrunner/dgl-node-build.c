@@ -306,6 +306,9 @@ static void dgl_load_images(AddressSpace *as, QList *images)
     }
 }
 
+/* Default HCLK for legacy descriptions and CPUs without a clock wire. */
+#define DGL_DEFAULT_HCLK_HZ 168000000
+
 /* Reset handler of an M-profile core after the first (see armv7m_load_kernel). */
 static void dgl_reset_cpu(void *opaque)
 {
@@ -325,6 +328,8 @@ static void dgl_build_armv7m(DglNodeMachineState *s, QDict *cpu)
     ARMv7MState *container;
     DeviceState *armv7m;
     g_autofree char *name = NULL;
+    Clock *hclk;
+    Clock *refclk;
 
     if (n >= DGL_MAX_CPUS) {
         dgl_desc_fail("cpus: at most %d CPUs", DGL_MAX_CPUS);
@@ -342,8 +347,15 @@ static void dgl_build_armv7m(DglNodeMachineState *s, QDict *cpu)
         /* Held in reset until boot.start_ns (dgl_start_cb). */
         object_property_set_bool(OBJECT(armv7m), "start-powered-off", true, &error_abort);
     }
-    qdev_connect_clock_in(armv7m, "cpuclk", s->sysclk);
-    qdev_connect_clock_in(armv7m, "refclk", s->refclk);
+    hclk = clock_new(OBJECT(container), "hclk");
+    clock_set_hz(hclk, DGL_DEFAULT_HCLK_HZ);
+    s->cpu_clocks[n] = hclk;
+
+    refclk = clock_new(OBJECT(container), "hclk-div");
+    clock_set_mul_div(refclk, DGL_SYSTICK_REF_DIVISOR, 1);
+    clock_set_source(refclk, hclk);
+    qdev_connect_clock_in(armv7m, "cpuclk", hclk);
+    qdev_connect_clock_in(armv7m, "refclk", refclk);
     /*
      * A container takes its memory as a subregion, and a region has one
      * container: core 0 gets system memory itself, later cores an alias of all

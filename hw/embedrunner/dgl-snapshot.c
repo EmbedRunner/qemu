@@ -16,7 +16,8 @@
  *   - the last level of every QEMU output that fans out through the bridge,
  *     so a device re-asserting an unchanged level after a restore sends no
  *     SignalOut (which the original run would not have sent either);
- *   - bytes received over UART crossings that the device has not taken yet.
+ *   - bytes received over UART crossings that the device has not taken yet;
+ *   - the root period of each Cortex-M CPU clock.
  *
  * Timers the core armed (ScheduleTimer) are not saved here: the core keeps
  * their deadlines and re-arms them on the restored engine before it resumes,
@@ -28,12 +29,13 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "qemu/timer.h"
+#include "hw/core/clock.h"
 #include "migration/vmstate.h"
 #include "migration/qemu-file-types.h"
 #include "dgl-node.h"
 
 /* Format of the "bridge" field; bump on any change. */
-#define DGL_SNAPSHOT_VERSION 2
+#define DGL_SNAPSHOT_VERSION 3
 
 /* Longest output key accepted on load ("path#gpio#line"). */
 #define DGL_SNAPSHOT_MAX_KEY 4096
@@ -97,6 +99,10 @@ static bool dgl_state_save(QEMUFile *f, void *pv, size_t size, const VMStateFiel
     g_list_free(keys);
 
     dgl_uart_save(s, f);
+    qemu_put_be32(f, s->num_armv7m);
+    for (unsigned i = 0; i < s->num_armv7m; i++) {
+        qemu_put_be64(f, clock_get(s->cpu_clocks[i]));
+    }
     return true;
 }
 
@@ -148,6 +154,25 @@ static bool dgl_state_load(QEMUFile *f, void *pv, size_t size, const VMStateFiel
     if (!dgl_uart_load(s, f, errp)) {
         return false;
     }
+    if (version >= 3) {
+        n = qemu_get_be32(f);
+        if (n != s->num_armv7m) {
+            error_setg(errp, "dgl-node: the snapshot has %u CPU clocks, this node %u",
+                       n, s->num_armv7m);
+            return false;
+        }
+        for (unsigned i = 0; i < n; i++) {
+            uint64_t period = qemu_get_be64(f);
+
+            if (period > UINT64_MAX / DGL_SYSTICK_REF_DIVISOR) {
+                error_setg(errp, "dgl-node: invalid period for CPU %u clock", i);
+                return false;
+            }
+            /* SysTick's leaf clock and timer state are migrated by the device. */
+            clock_update(s->cpu_clocks[i], period);
+        }
+    }
+
     if (qemu_file_get_error(f)) {
         error_setg(errp, "dgl-node: cannot read the bridge state");
         return false;

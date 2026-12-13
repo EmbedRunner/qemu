@@ -56,6 +56,7 @@ static uint32_t dgl_current_cpu(void)
 }
 
 static bool dgl_apply_event(DglNodeMachineState *s, const DglEvent *ev);
+static void *dgl_event_thread(void *opaque);
 
 /*
  * DglApplyFn for frames that come with a reply (DGL-69). Called before the
@@ -304,6 +305,20 @@ void dgl_machine_reset(MachineState *machine, ResetType type)
         }
     }
     qemu_devices_reset(type);
+
+    if (s->link && !s->event_thread_started) {
+        DglEvent ev;
+
+        /* Apply the core's cold-reset effects before any vCPU can run. */
+        while (dgl_link_wait_event(s->link, &ev, 0) == 1) {
+            if (!dgl_apply_event(s, &ev)) {
+                break;
+            }
+        }
+        s->event_thread_started = true;
+        qemu_thread_create(&s->event_thread, "dgl-events", dgl_event_thread, s,
+                           QEMU_THREAD_DETACHED);
+    }
 }
 
 /* boot.start_ns reached: power the (M-profile) cores on if RUN is released. */
@@ -576,6 +591,23 @@ static void dgl_invalidate_live(uint64_t addr, uint64_t len)
 #endif
 }
 
+static void dgl_set_cpu_clock(DglNodeMachineState *s, uint32_t cpu, uint64_t hz)
+{
+    uint64_t period = CLOCK_PERIOD_FROM_HZ(hz);
+
+    if (cpu >= s->num_armv7m) {
+        warn_report("dgl-node: SetCpuClock for unsupported CPU %u", cpu);
+        return;
+    }
+    if ((hz && !period) || period > UINT64_MAX / DGL_SYSTICK_REF_DIVISOR) {
+        warn_report("dgl-node: CPU %u clock %" PRIu64 " Hz is out of range", cpu, hz);
+        return;
+    }
+
+    /* The hardware clock only drives devices connected to this clock tree. */
+    clock_update(s->cpu_clocks[cpu], period);
+}
+
 static bool dgl_apply_event(DglNodeMachineState *s, const DglEvent *ev)
 {
     qemu_irq irq;
@@ -605,6 +637,9 @@ static bool dgl_apply_event(DglNodeMachineState *s, const DglEvent *ev)
             break;
         }
         qemu_irq_pulse(irq);
+        break;
+    case DGL_EV_SET_CPU_CLOCK:
+        dgl_set_cpu_clock(s, ev->line, ev->clock_hz);
         break;
     case DGL_EV_SCHEDULE_TIMER:
         dgl_schedule_timer(s, ev->token, ev->time_ns);
@@ -733,7 +768,5 @@ void dgl_node_open_link(DglNodeMachineState *s)
     if (s->ethernet && !s->grant_timer) {
         dgl_desc_fail("the Ethernet prototype requires the lockstep barrier");
     }
-    qemu_thread_create(&s->event_thread, "dgl-events", dgl_event_thread, s,
-                       QEMU_THREAD_DETACHED);
 }
 

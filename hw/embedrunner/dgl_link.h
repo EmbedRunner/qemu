@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define DGL_LINK_PROTOCOL_VERSION 11
+#define DGL_LINK_PROTOCOL_VERSION 12
 
 typedef struct DglLink DglLink;
 
@@ -33,6 +33,7 @@ typedef enum DglEventKind {
     DGL_EV_UART_RX = 8,        /* line = crossing: deliver data[0..len] to its UART (v5) */
     DGL_EV_INVALIDATE_RANGE = 10, /* addr, range_len, token */
     DGL_EV_TIME_GRANT = 9,     /* time_ns: run until this virtual time (v5, lockstep) */
+    DGL_EV_SET_CPU_CLOCK = 11,   /* line = CPU index, clock_hz (v12) */
 } DglEventKind;
 
 /* Bytes per UartTx frame (dgl_link_uart_tx splits longer writes) and per UartRx. */
@@ -41,7 +42,7 @@ typedef enum DglEventKind {
 
 typedef struct DglEvent {
     uint32_t kind;          /* DglEventKind */
-    uint32_t line;          /* SET_IRQ, PULSE_IRQ */
+    uint32_t line;          /* IRQ and UART events; SET_CPU_CLOCK: CPU index */
     uint32_t level;         /* SET_IRQ */
     uint32_t _reserved;
     uint64_t token;         /* SCHEDULE_TIMER, CANCEL_TIMER, INVALIDATE_RANGE; PAUSE,
@@ -52,12 +53,14 @@ typedef struct DglEvent {
     uint8_t data[DGL_UART_RX_MAX]; /* UART_RX */
     uint64_t addr;           /* INVALIDATE_RANGE: guest physical address */
     uint64_t range_len;      /* INVALIDATE_RANGE: byte count */
+    uint64_t clock_hz;       /* SET_CPU_CLOCK: frequency, zero if stopped */
 } DglEvent;
 
 /*
  * Applies one frame the core sent with a reply (DGL_EV_SET_IRQ, DGL_EV_PULSE_IRQ,
  * DGL_EV_SCHEDULE_TIMER, DGL_EV_CANCEL_TIMER, DGL_EV_PAUSE, DGL_EV_UART_RX,
- * DGL_EV_TIME_GRANT), in the calling thread, before the call that received it returns
+ * DGL_EV_TIME_GRANT, DGL_EV_SET_CPU_CLOCK), in the calling thread, before the call
+ * that received it returns
  * (protocol v3). The bridge calls these with the BQL held.
  */
 typedef void (*DglApplyFn)(void *opaque, const DglEvent *ev);

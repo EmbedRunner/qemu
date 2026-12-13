@@ -36,10 +36,18 @@ static void systick_set_period_from_clock(SysTickState *s)
      * Set the ptimer period from whichever clock is selected.
      * Must be called from within a ptimer transaction block.
      */
-    if (s->control & SYSTICK_CLKSOURCE) {
-        ptimer_set_period_from_clock(s->ptimer, s->cpuclk, 1);
-    } else {
-        ptimer_set_period_from_clock(s->ptimer, s->refclk, 1);
+    Clock *clk = s->control & SYSTICK_CLKSOURCE ? s->cpuclk : s->refclk;
+    bool clock_running = clock_is_enabled(clk);
+    bool resume = (s->control & SYSTICK_ENABLE) && clock_running &&
+                  (ptimer_get_limit(s->ptimer) || ptimer_get_count(s->ptimer));
+
+    if (!clock_running) {
+        /* Freeze the count, preserving the guest's ENABLE bit. */
+        ptimer_stop(s->ptimer);
+    }
+    ptimer_set_period_from_clock(s->ptimer, clk, 1);
+    if (resume) {
+        ptimer_run(s->ptimer, 0);
     }
 }
 
@@ -102,6 +110,10 @@ static MemTxResult systick_read(void *opaque, hwaddr addr, uint64_t *data,
             val = SYSCALIB_NOREF;
             break;
         }
+        if (!clock_is_enabled(s->refclk)) {
+            val = SYSCALIB_SKEW;
+            break;
+        }
         val = clock_ns_to_ticks(s->refclk, 10 * SCALE_MS) - 1;
         val &= SYSCALIB_TENMS;
         if (clock_ticks_to_ns(s->refclk, val + 1) != 10 * SCALE_MS) {
@@ -155,7 +167,11 @@ static MemTxResult systick_write(void *opaque, hwaddr addr,
 
         if ((oldval ^ value) & SYSTICK_ENABLE) {
             if (value & SYSTICK_ENABLE) {
-                ptimer_run(s->ptimer, 0);
+                Clock *clk = value & SYSTICK_CLKSOURCE ? s->cpuclk : s->refclk;
+
+                if (clock_is_enabled(clk)) {
+                    ptimer_run(s->ptimer, 0);
+                }
             } else {
                 ptimer_stop(s->ptimer);
             }
@@ -219,11 +235,11 @@ static void systick_cpuclk_update(void *opaque, ClockEvent event)
     SysTickState *s = SYSTICK(opaque);
 
     if (!(s->control & SYSTICK_CLKSOURCE)) {
-        /* currently using refclk, we can ignore cpuclk changes */
+        return;
     }
 
     ptimer_transaction_begin(s->ptimer);
-    ptimer_set_period_from_clock(s->ptimer, s->cpuclk, 1);
+    systick_set_period_from_clock(s);
     ptimer_transaction_commit(s->ptimer);
 }
 
@@ -232,11 +248,11 @@ static void systick_refclk_update(void *opaque, ClockEvent event)
     SysTickState *s = SYSTICK(opaque);
 
     if (s->control & SYSTICK_CLKSOURCE) {
-        /* currently using cpuclk, we can ignore refclk changes */
+        return;
     }
 
     ptimer_transaction_begin(s->ptimer);
-    ptimer_set_period_from_clock(s->ptimer, s->refclk, 1);
+    systick_set_period_from_clock(s);
     ptimer_transaction_commit(s->ptimer);
 }
 

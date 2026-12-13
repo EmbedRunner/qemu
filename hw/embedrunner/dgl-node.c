@@ -127,8 +127,6 @@
 #define DGL_M0_ARENA_SIZE   (DGL_M0_FLASH_SIZE + DGL_M0_SRAM_SIZE)
 #define DGL_M0_NUM_IRQ      96
 
-#define DGL_SYSCLK_HZ   168000000
-#define DGL_REFCLK_HZ   (DGL_SYSCLK_HZ / 8)
 
 
 /* ---- Node description: JSON helpers -------------------------------------- */
@@ -288,11 +286,6 @@ static void dgl_node_init(MachineState *machine)
     QObject *obj;
     QDict *desc;
     Error *err = NULL;
-
-    s->sysclk = clock_new(OBJECT(machine), "SYSCLK");
-    clock_set_hz(s->sysclk, DGL_SYSCLK_HZ);
-    s->refclk = clock_new(OBJECT(machine), "REFCLK");
-    clock_set_hz(s->refclk, DGL_REFCLK_HZ);
 
     dgl_node_init_tables(s);
 

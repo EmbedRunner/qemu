@@ -24,6 +24,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(DglNodeMachineState, DGL_NODE_MACHINE)
 
 /* Most CPUs per node (a GICv2 serves at most 8). */
 #define DGL_MAX_CPUS 8
+#define DGL_SYSTICK_REF_DIVISOR 8
 
 /* One memory of the description (arena.memories[]). */
 typedef struct DglMemory {
@@ -56,12 +57,12 @@ struct DglNodeMachineState {
     GHashTable *crossing_in;      /* crossing id -> qemu_irq (SetIrq target) */
     GHashTable *timers;           /* core timer token (uint64_t *) -> DglTimer * */
     GHashTable *uarts;            /* UART crossing id -> dgl-uart chardev (dgl-uart.c) */
-    Clock *sysclk;
-    Clock *refclk;
+    Clock *cpu_clocks[DGL_MAX_CPUS]; /* Cortex-M HCLK roots, by CPU index */
 
     DglLink *link;
     struct DglEthernetCable *ethernet;
     QemuThread event_thread;
+    bool event_thread_started;
     bool stopping;
     bool coherency_failed;        /* suppress later effects after invalidation failure */
 
