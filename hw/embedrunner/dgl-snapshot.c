@@ -18,7 +18,8 @@
  *     SignalOut (which the original run would not have sent either);
  *   - bytes received over UART crossings that the device has not taken yet;
  *   - the root period of each Cortex-M CPU clock;
- *   - managed memory read stalls and the vCPUs waiting for each region.
+ *   - managed memory read stalls and the vCPUs waiting for each region;
+ *   - the selected boot map, its zero alias and read denial.
  *
  * Timers the core armed (ScheduleTimer) are not saved here: the core keeps
  * their deadlines and re-arms them on the restored engine before it resumes,
@@ -37,7 +38,7 @@
 #include "dgl-node.h"
 
 /* Format of the "bridge" field; bump on any change. */
-#define DGL_SNAPSHOT_VERSION 4
+#define DGL_SNAPSHOT_VERSION 5
 
 /* Longest output key accepted on load ("path#gpio#line"). */
 #define DGL_SNAPSHOT_MAX_KEY 4096
@@ -174,6 +175,13 @@ static bool dgl_state_save(QEMUFile *f, void *pv, size_t size, const VMStateFiel
         qemu_put_be64(f, clock_get(s->cpu_clocks[i]));
     }
     dgl_save_busy_memories(s, f);
+    qemu_put_byte(f, s->boot_memory != NULL);
+    if (s->boot_memory) {
+        qemu_put_be64(f, s->boot_memory->base);
+        qemu_put_byte(f, s->zero_alias != NULL);
+        qemu_put_be64(f, s->read_blocked_memory ? s->read_blocked_memory->base :
+                      UINT64_MAX);
+    }
     return true;
 }
 
@@ -246,6 +254,19 @@ static bool dgl_state_load(QEMUFile *f, void *pv, size_t size, const VMStateFiel
 
     if (version >= 4 && !dgl_load_busy_memories(s, f, errp)) {
         return false;
+    }
+    if (version >= 5 && qemu_get_byte(f)) {
+        uint64_t boot_base = qemu_get_be64(f);
+        unsigned alias_zero = qemu_get_byte(f);
+        uint64_t deny_base = qemu_get_be64(f);
+
+        if (alias_zero > 1) {
+            error_setg(errp, "dgl-node: invalid snapshot boot alias flag");
+            return false;
+        }
+        if (!dgl_set_boot_map(s, boot_base, alias_zero, deny_base, errp)) {
+            return false;
+        }
     }
     if (qemu_file_get_error(f)) {
         error_setg(errp, "dgl-node: cannot read the bridge state");

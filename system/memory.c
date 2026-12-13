@@ -2431,19 +2431,22 @@ void memory_region_rom_device_set_romd(MemoryRegion *mr, bool romd_mode)
     }
 }
 
-void memory_region_rom_device_set_read_stalled(MemoryRegion *mr, bool stalled)
+void memory_region_rom_device_set_read_control(MemoryRegion *mr, bool stalled,
+                                               bool denied)
 {
     CPUState *cpu;
 
     assert(bql_locked());
     assert(memory_region_is_rom_device_view(mr));
-    if (mr->rom_device_read_stalled == stalled) {
+    if (mr->rom_device_read_stalled == stalled &&
+        mr->rom_device_read_denied == denied) {
         return;
     }
 
     mr->rom_device_read_stalled = stalled;
-    memory_region_rom_device_set_romd(mr, !stalled);
-    if (!stalled) {
+    mr->rom_device_read_denied = denied;
+    memory_region_rom_device_set_romd(mr, !stalled && !denied);
+    if (!stalled || denied) {
         CPU_FOREACH(cpu) {
             if (qatomic_read(&cpu->memory_stall) == mr) {
                 qatomic_set(&cpu->memory_stall, NULL);

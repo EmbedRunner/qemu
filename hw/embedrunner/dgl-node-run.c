@@ -33,6 +33,7 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-clock.h"
 #include "hw/core/irq.h"
+#include "hw/core/loader.h"
 #include "hw/core/sysbus.h"
 #include "hw/arm/armv7m.h"
 #include "hw/arm/boot.h"
@@ -124,6 +125,16 @@ static MemTxResult dgl_proxy_read(void *opaque, hwaddr offset, uint64_t *value,
          * still reach the callback. CPU loads are gated in the TCG path.
          */
         const uint8_t *backing = memory_region_get_ram_ptr(&r->mr);
+
+        if (r->mr.rom_device_read_denied && !attrs.debug &&
+            qemu_in_vcpu_thread()) {
+            /*
+             * This also covers CPU accesses made by an architectural
+             * helper outside the ordinary TCG load path.
+             */
+            *value = 0;
+            return MEMTX_ERROR;
+        }
         *value = ldn_le_p(backing + offset, size);
         return MEMTX_OK;
     }
@@ -325,6 +336,15 @@ void dgl_machine_reset(MachineState *machine, ResetType type)
         while (dgl_link_wait_event(s->link, &ev, 0) == 1) {
             if (!dgl_apply_event(s, &ev)) {
                 break;
+            }
+        }
+        if (s->boot_memory) {
+            /*
+             * The cold map arrived after the loader seeded the backing.
+             * Latch its vectors before any vCPU executes.
+             */
+            for (unsigned i = 0; i < s->num_armv7m; i++) {
+                cpu_reset(CPU(s->armv7m[i].cpu));
             }
         }
         s->event_thread_started = true;
@@ -607,7 +627,7 @@ static void dgl_invalidate_live(uint64_t addr, uint64_t len)
 #endif
 }
 
-DglMemory *dgl_managed_memory_at(DglNodeMachineState *s, uint64_t base)
+static DglMemory *dgl_memory_at(DglNodeMachineState *s, uint64_t base)
 {
     GHashTableIter it;
     gpointer value;
@@ -615,23 +635,30 @@ DglMemory *dgl_managed_memory_at(DglNodeMachineState *s, uint64_t base)
     g_hash_table_iter_init(&it, s->memories);
     while (g_hash_table_iter_next(&it, NULL, &value)) {
         DglMemory *mem = value;
-        if (mem->writes && mem->base == base) {
+        if (mem->base == base) {
             return mem;
         }
     }
     return NULL;
 }
 
-void dgl_memory_set_busy(DglMemory *mem, uint64_t deadline)
+DglMemory *dgl_managed_memory_at(DglNodeMachineState *s, uint64_t base)
 {
+    DglMemory *mem = dgl_memory_at(s, base);
+    return mem && mem->writes ? mem : NULL;
+}
+
+static void dgl_update_memory_reads(DglMemory *mem)
+{
+    MemoryRegion *mr = &mem->writes->mr;
 #ifdef CONFIG_TCG
-    bool newly_busy = deadline && !mem->busy_until;
+    bool was_direct = memory_region_is_romd(mr);
 #endif
 
-    mem->busy_until = deadline;
-    memory_region_rom_device_set_read_stalled(&mem->writes->mr, deadline != 0);
+    memory_region_rom_device_set_read_control(mr, mem->busy_until != 0,
+                                              mem->deny_reads);
 #ifdef CONFIG_TCG
-    if (newly_busy) {
+    if (was_direct && !memory_region_is_romd(mr)) {
         /*
          * Break existing TB chains to this memory. Both physical and alias
          * fetches use the same RAM block and offset.
@@ -641,6 +668,90 @@ void dgl_memory_set_busy(DglMemory *mem, uint64_t deadline)
         tb_invalidate_phys_range(NULL, first, first + mem->size - 1);
     }
 #endif
+}
+
+void dgl_memory_set_busy(DglMemory *mem, uint64_t deadline)
+{
+    mem->busy_until = deadline;
+    dgl_update_memory_reads(mem);
+}
+
+bool dgl_set_boot_map(DglNodeMachineState *s, uint64_t vector_base,
+                      bool alias_zero, uint64_t deny_base, Error **errp)
+{
+    DglMemory *boot = dgl_memory_at(s, vector_base);
+    DglMemory *deny = deny_base == UINT64_MAX ? NULL :
+                      dgl_managed_memory_at(s, deny_base);
+    MemoryRegion *next_alias = NULL;
+
+    if (!s->num_armv7m || !boot || !boot->physical || boot->size < 8 ||
+        vector_base > UINT32_MAX - 7 || (vector_base & 3) ||
+        dgl_memory_at(s, 0) ||
+        (deny_base != UINT64_MAX && (!deny || !tcg_enabled()))) {
+        error_setg(errp, "dgl-node: invalid boot map for vector base 0x%" PRIx64
+                   " and read-denied base 0x%" PRIx64, vector_base, deny_base);
+        return false;
+    }
+
+    if (!s->boot_memory) {
+        ARMCPU *cpu = s->armv7m[0].cpu;
+        CPUState *cs = CPU(cpu);
+        int asidx = arm_feature(&cpu->env, ARM_FEATURE_EL3) ?
+                    ARMASIdx_S : ARMASIdx_NS;
+        AddressSpace *kernel_as = cpu_get_address_space(cs, asidx);
+
+        /*
+         * Retained ELF/RAM blobs would reload into the new view on reset.
+         * The first core selection comes after the initial seed.
+         */
+        rom_discard_data_for_as(kernel_as);
+        if (cs->as != kernel_as) {
+            rom_discard_data_for_as(cs->as);
+        }
+    }
+    for (unsigned i = 0; i < s->num_armv7m; i++) {
+        ARMCPU *cpu = s->armv7m[i].cpu;
+        cpu->m_reset_vector_address = vector_base;
+        cpu->m_reset_vector_address_set = true;
+    }
+
+    memory_region_transaction_begin();
+    if (alias_zero) {
+        if (!boot->boot_alias) {
+            g_autofree char *name = g_strdup_printf("dgl.boot@%" PRIx64,
+                                                    vector_base);
+            boot->boot_alias = g_new0(MemoryRegion, 1);
+            memory_region_init_alias(boot->boot_alias, OBJECT(s), name,
+                                     boot->physical, 0, boot->size);
+            memory_region_set_enabled(boot->boot_alias, false);
+            memory_region_add_subregion(get_system_memory(), 0,
+                                        boot->boot_alias);
+        }
+        next_alias = boot->boot_alias;
+    }
+    if (s->zero_alias != next_alias) {
+        if (s->zero_alias) {
+            memory_region_set_enabled(s->zero_alias, false);
+        }
+        if (next_alias) {
+            memory_region_set_enabled(next_alias, true);
+        }
+        s->zero_alias = next_alias;
+    }
+    if (s->read_blocked_memory != deny) {
+        if (s->read_blocked_memory) {
+            s->read_blocked_memory->deny_reads = false;
+            dgl_update_memory_reads(s->read_blocked_memory);
+        }
+        if (deny) {
+            deny->deny_reads = true;
+            dgl_update_memory_reads(deny);
+        }
+        s->read_blocked_memory = deny;
+    }
+    s->boot_memory = boot;
+    memory_region_transaction_commit();
+    return true;
 }
 
 static void dgl_set_cpu_clock(DglNodeMachineState *s, uint32_t cpu, uint64_t hz)
@@ -690,6 +801,20 @@ static bool dgl_apply_event(DglNodeMachineState *s, const DglEvent *ev)
         }
         qemu_irq_pulse(irq);
         break;
+    case DGL_EV_BOOT_MAP: {
+        Error *err = NULL;
+
+        if (ev->level > 1) {
+            error_setg(&err, "dgl-node: invalid boot alias flag %u", ev->level);
+        } else if (dgl_set_boot_map(s, ev->addr, ev->level, ev->range_len,
+                                    &err)) {
+            break;
+        }
+        error_report_err(err);
+        qemu_system_shutdown_request_with_code(SHUTDOWN_CAUSE_HOST_ERROR,
+                                               EXIT_FAILURE);
+        return false;
+    }
     case DGL_EV_MEMORY_BUSY: {
         DglMemory *mem = dgl_managed_memory_at(s, ev->addr);
         if (!mem || !tcg_enabled()) {

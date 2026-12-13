@@ -562,14 +562,27 @@ static void arm_cpu_reset_hold(Object *obj, ResetType type)
         env->v7m.vecbase[M_REG_NS] = cpu->init_nsvtor & 0xffffff80;
 
         /* Load the initial SP and PC from offset 0 and 4 in the vector table */
-        vecbase = env->v7m.vecbase[env->v7m.secure];
-        rom = rom_ptr_for_as(cs->as, vecbase, 8);
+        if (cpu->m_reset_vector_address_set) {
+            vecbase = cpu->m_reset_vector_address;
+            rom = NULL;
+        } else {
+            vecbase = env->v7m.vecbase[env->v7m.secure];
+            rom = rom_ptr_for_as(cs->as, vecbase, 8);
+        }
         if (rom) {
             /* Address zero is covered by ROM which hasn't yet been
              * copied into physical memory.
              */
             initial_msp = ldl_p(rom);
             initial_pc = ldl_p(rom + 4);
+        } else if (cpu->m_reset_vector_address_set) {
+            /*
+             * A board-selected source has already been seeded. Read its
+             * backing as a reset operation, independently of guest policy.
+             */
+            MemTxAttrs attrs = { .debug = true };
+            initial_msp = address_space_ldl_le(cs->as, vecbase, attrs, NULL);
+            initial_pc = address_space_ldl_le(cs->as, vecbase + 4, attrs, NULL);
         } else {
             /* Address zero not covered by a ROM blob, or the ROM blob
              * is in non-modifiable memory and this is a second reset after

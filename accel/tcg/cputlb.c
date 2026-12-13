@@ -1935,7 +1935,7 @@ static uint64_t int_ld_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
                                 int mmu_idx, MMUAccessType type, uintptr_t ra,
                                 MemoryRegion *mr, hwaddr mr_offset)
 {
-    if (unlikely(mr->rom_device_read_stalled)) {
+    if (unlikely(mr->rom_device_read_stalled && !mr->rom_device_read_denied)) {
         /*
          * Retry this instruction once the device releases the read. The
          * CPU is idle meanwhile, so the virtual device timer keeps running.
@@ -1956,8 +1956,13 @@ static uint64_t int_ld_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
         this_size = 1 << this_mop;
         this_mop |= MO_BE;
 
-        r = memory_region_dispatch_read(mr, mr_offset, &val,
-                                        this_mop, full->attrs);
+        if (unlikely(mr->rom_device_read_denied)) {
+            val = 0;
+            r = MEMTX_ERROR;
+        } else {
+            r = memory_region_dispatch_read(mr, mr_offset, &val,
+                                            this_mop, full->attrs);
+        }
         dgl_trace_cpu_mmio(full->phys_addr | (addr & ~TARGET_PAGE_MASK),
                            addr, cpu->cpu_index, val, this_mop, false, r);
         if (unlikely(r != MEMTX_OK)) {

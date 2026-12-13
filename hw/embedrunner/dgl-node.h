@@ -31,6 +31,9 @@ typedef struct DglMemory {
     uint64_t base;
     uint64_t size;
     bool read_only;
+    bool deny_reads;
+    MemoryRegion *physical;
+    MemoryRegion *boot_alias;
     struct DglProxyRegion *writes;
     uint64_t busy_until;         /* zero unless held by the native model */
 } DglMemory;
@@ -55,6 +58,9 @@ struct DglNodeMachineState {
     MemoryRegion private_arena;   /* only without a large enough machine->ram */
     GHashTable *devices;          /* instance path -> DeviceState * */
     GHashTable *memories;         /* memory path -> DglMemory * */
+    DglMemory *boot_memory;      /* NULL until the core selects a boot map */
+    DglMemory *read_blocked_memory;
+    MemoryRegion *zero_alias;    /* active static or core-selected alias */
     GHashTable *outputs;          /* "path#gpio#line" -> DglOutput * */
     GHashTable *crossing_in;      /* crossing id -> qemu_irq (SetIrq target) */
     GHashTable *timers;           /* core timer token (uint64_t *) -> DglTimer * */
@@ -154,6 +160,8 @@ void dgl_set_properties(Object *obj, QDict *props, const char *path);
 void dgl_node_apply(DglNodeMachineState *s, const DglEvent *ev);
 DglMemory *dgl_managed_memory_at(DglNodeMachineState *s, uint64_t base);
 void dgl_memory_set_busy(DglMemory *mem, uint64_t deadline);
+bool dgl_set_boot_map(DglNodeMachineState *s, uint64_t vector_base,
+                      bool alias_zero, uint64_t deny_base, Error **errp);
 
 /* ---- UART crossings (dgl-uart.c) ------------------------------------------ */
 

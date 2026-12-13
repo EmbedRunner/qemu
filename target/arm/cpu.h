@@ -1037,6 +1037,9 @@ struct ArchCPU {
     uint32_t init_svtor;
     /* For v8M, initial value of the Non-secure VTOR */
     uint32_t init_nsvtor;
+    /* Optional physical source of reset vectors, independent of VTOR. */
+    uint32_t m_reset_vector_address;
+    bool m_reset_vector_address_set;
 
     /* [QEMU_]KVM_ARM_TARGET_* constant for this CPU, or
      * QEMU_KVM_ARM_TARGET_NONE if the kernel doesn't support this CPU type.

@@ -65,3 +65,9 @@ Cortex-M qualification and controlled memory (D-130 tracking rule):
 * DGL-195.1.31.7.2, D-162 integration, paused flash access.
   Inhibit virtual-time warp during a pending VM stop so snapshots retain
   a stalled fetch and its scheduled completion at the requested time.
+* DGL-195.1.31.2.1 and .7.3, D-162 integration, 810df6aff7.
+  Use the protocol 14 header for native boot-map selection.
+* DGL-195.1.31.2.1 and .7.3, D-162 integration, boot mapping and read policy.
+  Select Cortex-M reset vectors and the zero alias from the native event.
+  Preserve boot memory across resets, fault managed CPU reads when requested,
+  and restore the active map and read policy from snapshots.

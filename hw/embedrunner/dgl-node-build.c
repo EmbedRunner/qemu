@@ -189,6 +189,9 @@ static void dgl_map_alias_list(DglNodeMachineState *s, QList *list, const char *
         memory_region_init_alias(mr, OBJECT(s), name, target, offset, size);
         memory_region_set_readonly(mr, read_only);
         memory_region_add_subregion(get_system_memory(), addr, mr);
+        if (addr == 0) {
+            s->zero_alias = mr;
+        }
     }
 }
 
@@ -260,6 +263,7 @@ static void dgl_build_memories(DglNodeMachineState *s, MachineState *machine, QD
         mem->base = base;
         mem->size = size;
         mem->read_only = read_only;
+        mem->physical = mr;
         if (!g_hash_table_insert(s->memories, g_strdup(path), mem)) {
             dgl_desc_fail("%s: duplicate memory path", path);
         }

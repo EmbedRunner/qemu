@@ -3498,7 +3498,8 @@ MemTxResult address_space_write_rom(AddressSpace *as, hwaddr addr,
         MemoryRegion *mr = address_space_translate(as, addr, &addr1, &l,
                                                    true, attrs);
 
-        if (!memory_region_supports_direct_access(mr)) {
+        if (!memory_region_supports_direct_access(mr) &&
+            !memory_region_is_rom_device_view(mr)) {
             l = memory_access_size(mr, l, addr1);
         } else {
             /* ROM/RAM case */
@@ -3532,7 +3533,8 @@ void address_space_flush_icache_range(AddressSpace *as,
         MemoryRegion *mr = address_space_translate(as, addr, &addr1, &l, true,
                                                    MEMTXATTRS_UNSPECIFIED);
 
-        if (!memory_region_supports_direct_access(mr)) {
+        if (!memory_region_supports_direct_access(mr) &&
+            !memory_region_is_rom_device_view(mr)) {
             l = memory_access_size(mr, l, addr1);
         } else {
             /* ROM/RAM case */

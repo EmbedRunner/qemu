@@ -1294,6 +1294,18 @@ static void rom_reset(void *unused)
     }
 }
 
+void rom_discard_data_for_as(AddressSpace *as)
+{
+    Rom *rom;
+
+    assert(as && roms_loaded);
+    QTAILQ_FOREACH(rom, &roms, next) {
+        if (rom->as == as && !rom->fw_file && rom->data) {
+            rom_free_data(rom);
+        }
+    }
+}
+
 /* Return true if two consecutive ROMs in the ROM list overlap */
 static bool roms_overlap(Rom *last_rom, Rom *this_rom)
 {

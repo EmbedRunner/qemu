@@ -571,6 +571,7 @@ struct MemoryRegion {
     bool rom_device;
     bool rom_device_view;
     bool rom_device_read_stalled;
+    bool rom_device_read_denied;
     bool flush_coalesced_mmio;
     bool lockless_io;
     bool unmergeable;
@@ -1984,9 +1985,10 @@ void memory_region_rom_device_set_romd(MemoryRegion *mr, bool romd_mode);
 
 /*
  * Gate CPU reads and instruction fetches on a ROM device view. BQL held.
- * On assertion the caller must invalidate translated code in the view.
+ * The caller must invalidate translated code when direct reads are disabled.
  */
-void memory_region_rom_device_set_read_stalled(MemoryRegion *mr, bool stalled);
+void memory_region_rom_device_set_read_control(MemoryRegion *mr, bool stalled,
+                                               bool denied);
 
 /**
  * memory_region_set_coalescing: Enable memory coalescing for the region.
@@ -2723,6 +2725,9 @@ static inline bool memory_region_supports_direct_access(const MemoryRegion *mr)
 static inline bool memory_access_is_direct(const MemoryRegion *mr,
                                            bool is_write, MemTxAttrs attrs)
 {
+    if (attrs.debug && memory_region_is_rom_device_view(mr)) {
+        return true;
+    }
     if (!memory_region_supports_direct_access(mr)) {
         return false;
     }
