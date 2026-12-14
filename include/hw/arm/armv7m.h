@@ -71,6 +71,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(ARMv7MState, ARMV7M)
  *   (default is calculated from refclk)
  * + Property "erratum-563915": omit the Cortex-M3 exception entry and return
  *   contributions to the event register. Defaults false.
+ * + Property "erratum-740455": pend an instruction BusFault with SVC if
+ *   its return address is unmapped. Defaults false.
  * + Property "erratum-463764": allow a nested return-only Cortex-M3 handler
  *   to stall the interrupted handler when SLEEPONEXIT is set. Defaults false.
  * + Property "enable-sleep-signals": enable GPIO sleep-controller handoff.
@@ -150,6 +152,7 @@ struct ARMv7MState {
     bool enable_bitband;
     bool enable_sleep_signals;
     bool erratum_563915;
+    bool erratum_740455;
     bool erratum_463764;
     bool stop_on_no_cpu_clock;
     bool start_powered_off;

@@ -2303,6 +2303,20 @@ void arm_v7m_cpu_do_interrupt(CPUState *cs)
     case EXCP_SWI:
         /* The PC already points to the next instruction.  */
         armv7m_nvic_set_pending(env->nvic, ARMV7M_EXCP_SVC, env->v7m.secure);
+        if (unlikely(cpu->m_erratum_740455)) {
+            /*
+             * Arm 740455, unmapped instruction fetch on Cortex-M3.
+             * Only inspect the memory map. Never speculate an MMIO read.
+             * Pend both exceptions before stacking, so NVIC priority
+             * decides their order and the second can tail-chain.
+             */
+            AddressSpace *as = arm_addressspace(cs, MEMTXATTRS_UNSPECIFIED);
+
+            if (!memory_region_present(as->root, env->regs[15])) {
+                env->v7m.cfsr[M_REG_NS] |= R_V7M_CFSR_IBUSERR_MASK;
+                armv7m_nvic_set_pending(env->nvic, ARMV7M_EXCP_BUS, false);
+            }
+        }
         break;
     case EXCP_PREFETCH_ABORT:
     case EXCP_DATA_ABORT:

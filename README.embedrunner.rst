@@ -106,6 +106,11 @@ Cortex-M qualification and controlled memory (D-130 tracking rule):
   registrations. The literal comparator registers provide storage only.
   Flash patch remapping, halting debug, and trace packet generation and
   transport are outside this model.
+* DGL-195.1.31.9.30.4, Cortex-M3 SVC exception ordering.
+  The ``armv7m`` property ``erratum-740455`` lets an unmapped return PC
+  pend an instruction BusFault with SVC. It inspects the address map on
+  selected SVCs only. MPU permissions and mapped device failures are
+  outside this model.
 * DGL-195.1.31.9.30.2, D-100 CPU integration and D-169 opt-in.
   The ``armv7m`` property ``erratum-563915`` suppresses exception entry and
   return events while preserving the explicit event and SEVONPEND paths.

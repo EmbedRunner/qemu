@@ -1060,6 +1060,8 @@ struct ArchCPU {
 
     /* Cortex-M3 erratum 563915: exception entry and return omit the event. */
     bool m_erratum_563915;
+    /* Cortex-M3 erratum 740455: unmapped fetch following SVC. */
+    bool m_erratum_740455;
     bool m_erratum_463764;
     bool m_erratum_463764_halted; /* Migration copy of the halt reason. */
 
