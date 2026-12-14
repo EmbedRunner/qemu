@@ -333,6 +333,7 @@ static void dgl_imx6_validate_nvrams(QList *nvrams)
 
 static void dgl_imx6_attach_nvrams(MachineState *machine, QList *nvrams)
 {
+#ifdef CONFIG_POSIX
     const QListEntry *e;
 
     QLIST_FOREACH_ENTRY(nvrams, e) {
@@ -359,6 +360,11 @@ static void dgl_imx6_attach_nvrams(MachineState *machine, QList *nvrams)
         memory_region_add_subregion(get_system_memory(),
                                     dgl_desc_u64(nvram, "base", slot), mr);
     }
+#else
+    if (!qlist_empty(nvrams)) {
+        dgl_desc_fail("imx6q: file-backed NVRAM requires a POSIX host");
+    }
+#endif
 }
 
 void dgl_imx6_build(DglNodeMachineState *s, MachineState *machine,
