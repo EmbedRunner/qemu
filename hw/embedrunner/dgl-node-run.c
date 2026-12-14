@@ -102,6 +102,13 @@ static MemTxResult dgl_proxy_access(DglProxyRegion *r, hwaddr offset,
     int rc = dgl_link_mmio(r->s->link, dgl_current_cpu(), r->id, offset, size,
                           write, dgl_now_ns(), dgl_access_pc(), value,
                           dgl_apply_sync, r->s);
+    /*
+     * Wider reads used to fail during address validation. Preserve that
+     * fault if the addressed model cannot serve the full register pair.
+     */
+    if (size == 8 && rc == DGL_ERR_BUS) {
+        return MEMTX_DECODE_ERROR;
+    }
     if (rc == DGL_ERR_BUS && r->fault_on_error) {
         return MEMTX_ERROR;
     }
@@ -155,14 +162,33 @@ static MemTxResult dgl_proxy_write(void *opaque, hwaddr offset, uint64_t value,
     return dgl_proxy_access(r, offset - r->offset, &value, size, true);
 }
 
+/*
+ * TCG can issue one aligned 64-bit load for an M-profile LDRD. Preserve
+ * that width through the existing link so a counter model can sample both
+ * halves at the same instant and reject unsupported register pairs.
+ * Keep the original limits on stores, ROM views and other profiles.
+ */
+static bool dgl_proxy_accepts(void *opaque, hwaddr offset, unsigned size,
+                              bool is_write, MemTxAttrs attrs)
+{
+    DglProxyRegion *r = opaque;
+
+    return size <= 4 ||
+           (size == 8 && !is_write && r->s->num_armv7m &&
+            !memory_region_is_rom_device_view(&r->mr) &&
+            offset < memory_region_size(&r->mr) &&
+            memory_region_size(&r->mr) - offset >= size);
+}
+
 const MemoryRegionOps dgl_proxy_ops = {
     .read_with_attrs = dgl_proxy_read,
     .write_with_attrs = dgl_proxy_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid.min_access_size = 1,
-    .valid.max_access_size = 4,
+    .valid.max_access_size = 8,
+    .valid.accepts = dgl_proxy_accepts,
     .impl.min_access_size = 1,
-    .impl.max_access_size = 4,
+    .impl.max_access_size = 8,
 };
 
 /* ---- QEMU outputs: fan-out to local inputs and SignalOut ------------------ */
