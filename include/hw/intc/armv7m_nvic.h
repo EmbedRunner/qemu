@@ -31,7 +31,7 @@ typedef struct VecInfo {
     uint8_t enabled;
     uint8_t pending;
     uint8_t active;
-    uint8_t level; /* exceptions <=15 never set level */
+    uint8_t level; /* external IRQs and the optional level-sensitive NMI */
 } VecInfo;
 
 struct NVICState {

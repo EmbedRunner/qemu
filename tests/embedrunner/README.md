@@ -18,6 +18,21 @@ checkout. It sends a byte over USART1 on a Netduino Plus 2, migrates before
 the guest can read it, then checks the configuration, pending receive data
 and interrupt at the destination.
 
+## Cortex-M stopped clock and level NMI
+
+From the EmbedRunner product checkout, run:
+
+```sh
+cargo bootstrap dev-env bash -c 'python3 "$EMRUN_QEMU_TESTS/cortex-m-clock/check.py"'
+```
+
+The test builds a small Cortex-M3 guest and a native link peer with Cargo,
+Clang and the Rust toolchain linker. It stops the CPU clock in an MMIO reply,
+uses an independent virtual timer to assert an NMI while stopped, and migrates
+before restoring the clock.
+It also checks that clock recovery preserves WFE, deep-sleep and RUN holds,
+and exercises the default behavior with a zero rate and the existing NMI input.
+
 ## WFI instruction-accounting regression
 
 `icount-wfi-regression.py` is a local integration check for DGL-92. It needs the

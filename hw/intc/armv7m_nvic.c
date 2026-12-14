@@ -929,7 +929,8 @@ int armv7m_nvic_complete_irq(NVICState *s, int irq, bool secure)
             }
             break;
         case -2:
-            vec = &s->vectors[ARMV7M_EXCP_NMI];
+            irq = ARMV7M_EXCP_NMI;
+            vec = &s->vectors[irq];
             break;
         case -3:
             vec = &s->sec_vectors[ARMV7M_EXCP_HARD];
@@ -945,10 +946,8 @@ int armv7m_nvic_complete_irq(NVICState *s, int irq, bool secure)
 
     vec->active = 0;
     if (vec->level) {
-        /* Re-pend the exception if it's still held high; only
-         * happens for external IRQs
-         */
-        assert(irq >= NVIC_FIRST_IRQ);
+        /* Re-pend an external IRQ or the dedicated level-sensitive NMI. */
+        assert(irq >= NVIC_FIRST_IRQ || irq == ARMV7M_EXCP_NMI);
         nvic_update_pending_state(s, vec, irq, 1);
     }
 
@@ -1033,6 +1032,20 @@ static void nvic_nmi_trigger(void *opaque, int n, int level)
      */
     if (level) {
         armv7m_nvic_set_pending(s, ARMV7M_EXCP_NMI, false);
+    }
+}
+
+static void nvic_level_nmi(void *opaque, int n, int level)
+{
+    NVICState *s = opaque;
+    VecInfo *vec = &s->vectors[ARMV7M_EXCP_NMI];
+    bool asserted = level != 0;
+
+    if (vec->level != asserted) {
+        vec->level = asserted;
+        if (asserted) {
+            armv7m_nvic_set_pending(s, ARMV7M_EXCP_NMI, false);
+        }
     }
 }
 
@@ -2660,10 +2673,11 @@ static const Property props_nvic[] = {
     DEFINE_PROP_UINT8("num-prio-bits", NVICState, num_prio_bits, 0),
 };
 
-static void armv7m_nvic_reset(DeviceState *dev)
+static void armv7m_nvic_reset_hold(Object *obj, ResetType type)
 {
+    NVICState *s = NVIC(obj);
+    bool level_nmi = s->vectors[ARMV7M_EXCP_NMI].level;
     int resetprio;
-    NVICState *s = NVIC(dev);
 
     memset(s->vectors, 0, sizeof(s->vectors));
     memset(s->sec_vectors, 0, sizeof(s->sec_vectors));
@@ -2671,6 +2685,7 @@ static void armv7m_nvic_reset(DeviceState *dev)
     s->prigroup[M_REG_S] = 0;
 
     s->vectors[ARMV7M_EXCP_NMI].enabled = 1;
+    s->vectors[ARMV7M_EXCP_NMI].level = level_nmi;
     /* MEM, BUS, and USAGE are enabled through
      * the System Handler Control register
      */
@@ -2732,6 +2747,16 @@ static void armv7m_nvic_reset(DeviceState *dev)
          * reset function.
          */
         arm_rebuild_hflags(&s->cpu->env);
+    }
+}
+
+static void armv7m_nvic_reset_exit(Object *obj, ResetType type)
+{
+    NVICState *s = NVIC(obj);
+
+    /* A level held across reset is still present after the CPU resets. */
+    if (s->vectors[ARMV7M_EXCP_NMI].level) {
+        armv7m_nvic_set_pending(s, ARMV7M_EXCP_NMI, false);
     }
 }
 
@@ -2809,15 +2834,18 @@ static void armv7m_nvic_instance_init(Object *obj)
     qdev_init_gpio_in_named(dev, nvic_systick_trigger, "systick-trigger",
                             M_REG_NUM_BANKS);
     qdev_init_gpio_in_named(dev, nvic_nmi_trigger, "NMI", 1);
+    qdev_init_gpio_in_named(dev, nvic_level_nmi, "level-nmi", 1);
 }
 
 static void armv7m_nvic_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
+    ResettableClass *rc = RESETTABLE_CLASS(klass);
 
     dc->vmsd  = &vmstate_nvic;
     device_class_set_props(dc, props_nvic);
-    device_class_set_legacy_reset(dc, armv7m_nvic_reset);
+    rc->phases.hold = armv7m_nvic_reset_hold;
+    rc->phases.exit = armv7m_nvic_reset_exit;
     dc->realize = armv7m_nvic_realize;
 }
 

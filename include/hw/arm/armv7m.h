@@ -41,6 +41,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(ARMv7MState, ARMV7M)
  * + Named GPIO output SYSRESETREQ: signalled for guest AIRCR.SYSRESETREQ.
  *   If this GPIO is not wired up then the NVIC will default to performing
  *   a qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET).
+ * + Named GPIO input NMI: assert a pending NMI.
+ * + Named GPIO input level-nmi: pend an NMI and keep re-pending it on
+ *   exception return while the input is high.
  * + Property "cpu-type": CPU type to instantiate
  * + Property "num-irq": number of external IRQ lines
  * + Property "num-prio-bits": number of priority bits in the NVIC
@@ -70,6 +73,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(ARMv7MState, ARMV7M)
  *   Input "event" delivers an event without interrupting the CPU.
  *   The "wake-irq" inputs act as NVIC inputs that can additionally qualify
  *   wakeup and pulse the "wake-irq-qualified" output, as can "event".
+ * + Property "stop-on-no-cpu-clock": freeze execution while cpuclk is zero
+ *   (default false). Nonzero clock rates do not set the instruction rate.
  * + Clock input "refclk" is the external reference clock for the systick timers
  * + Clock input "cpuclk" is the main CPU clock
  */
@@ -130,6 +135,7 @@ struct ARMv7MState {
     uint32_t systick_calib;
     bool enable_bitband;
     bool enable_sleep_signals;
+    bool stop_on_no_cpu_clock;
     bool start_powered_off;
     bool vfp;
     bool dsp;

@@ -86,3 +86,8 @@ Cortex-M qualification and controlled memory (D-130 tracking rule):
   wait entry, context hold, event delivery and nominated NVIC wake inputs
   through GPIO lines. The power controller chooses clocks and wake policy.
   The wait and pending wake state are migrated with the CPU container.
+* Cortex-M stopped clock and NMI inputs.
+  The opt-in stop-on-no-cpu-clock property stops TCG execution at a zero
+  CPU clock rate. Virtual timers remain live and the CPU resumes its
+  previous context when the clock returns. The separate level-nmi input
+  re-pends on exception return while high.

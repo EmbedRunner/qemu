@@ -561,6 +561,8 @@ struct CPUState {
     uint32_t halted;
     /* A device has stalled a load or instruction fetch. Access atomically. */
     MemoryRegion *memory_stall;
+    /* The modeled hardware CPU clock is stopped. Access atomically. */
+    bool clock_stopped;
     int32_t exception_index;
 
     bool vcpu_dirty;

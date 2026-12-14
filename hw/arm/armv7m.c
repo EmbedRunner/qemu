@@ -250,6 +250,20 @@ static const MemoryRegionOps ppb_default_ops = {
     .valid.max_access_size = 8,
 };
 
+static void armv7m_cpuclk_update(void *opaque, ClockEvent event)
+{
+    ARMv7MState *s = opaque;
+
+    if (s->stop_on_no_cpu_clock && s->cpu) {
+        CPUState *cs = CPU(s->cpu);
+        bool stopped = !clock_is_enabled(s->cpuclk);
+
+        if (qatomic_xchg(&cs->clock_stopped, stopped) != stopped) {
+            cpu_exit(cs);
+        }
+    }
+}
+
 static void armv7m_instance_init(Object *obj)
 {
     ARMv7MState *s = ARMV7M(obj);
@@ -278,7 +292,8 @@ static void armv7m_instance_init(Object *obj)
     }
 
     s->refclk = qdev_init_clock_in(DEVICE(obj), "refclk", NULL, NULL, 0);
-    s->cpuclk = qdev_init_clock_in(DEVICE(obj), "cpuclk", NULL, NULL, 0);
+    s->cpuclk = qdev_init_clock_in(DEVICE(obj), "cpuclk",
+                                  armv7m_cpuclk_update, s, ClockUpdate);
 }
 
 static bool armv7m_sleep_prepare(void *opaque, bool wfe)
@@ -528,6 +543,9 @@ static void armv7m_realize(DeviceState *dev, Error **errp)
         return;
     }
 
+    /* Connecting the initial clock does not deliver a ClockUpdate. */
+    armv7m_cpuclk_update(s, ClockUpdate);
+
     /* Note that we must realize the NVIC after the CPU */
     if (!sysbus_realize(SYS_BUS_DEVICE(&s->nvic), errp)) {
         return;
@@ -540,6 +558,7 @@ static void armv7m_realize(DeviceState *dev, Error **errp)
     qdev_pass_gpios(DEVICE(&s->nvic), dev, NULL);
     qdev_pass_gpios(DEVICE(&s->nvic), dev, "SYSRESETREQ");
     qdev_pass_gpios(DEVICE(&s->nvic), dev, "NMI");
+    qdev_pass_gpios(DEVICE(&s->nvic), dev, "level-nmi");
 
     if (s->enable_sleep_signals) {
         qdev_init_gpio_out_named(dev, &s->deep_wfi, "deep-wfi", 1);
@@ -738,6 +757,8 @@ static const Property armv7m_properties[] = {
     DEFINE_PROP_BOOL("enable-bitband", ARMv7MState, enable_bitband, false),
     DEFINE_PROP_BOOL("enable-sleep-signals", ARMv7MState, enable_sleep_signals,
                      false),
+    DEFINE_PROP_BOOL("stop-on-no-cpu-clock", ARMv7MState, stop_on_no_cpu_clock,
+                     false),
     DEFINE_PROP_BOOL("start-powered-off", ARMv7MState, start_powered_off,
                      false),
     DEFINE_PROP_BOOL("vfp", ARMv7MState, vfp, true),
@@ -799,10 +820,18 @@ static const VMStateDescription vmstate_armv7m_sleep = {
     }
 };
 
+static int armv7m_post_load(void *opaque, int version_id)
+{
+    /* Clock VMState restores the period without notifying callbacks. */
+    armv7m_cpuclk_update(opaque, ClockUpdate);
+    return 0;
+}
+
 static const VMStateDescription vmstate_armv7m = {
     .name = "armv7m",
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = armv7m_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_CLOCK(refclk, ARMv7MState),
         VMSTATE_CLOCK(cpuclk, ARMv7MState),

@@ -95,6 +95,7 @@ bool cpu_thread_is_idle(CPUState *cpu)
         return true;
     }
     if (!qatomic_read(&cpu->memory_stall) &&
+        !qatomic_read(&cpu->clock_stopped) &&
         (!cpu->halted || cpu_has_work(cpu))) {
         return false;
     }

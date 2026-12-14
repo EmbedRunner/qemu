@@ -658,7 +658,8 @@ static inline void tb_add_jump(TranslationBlock *tb, int n,
 static inline bool cpu_handle_halt(CPUState *cpu)
 {
 #ifndef CONFIG_USER_ONLY
-    if (qatomic_read(&cpu->memory_stall)) {
+    if (qatomic_read(&cpu->memory_stall) ||
+        qatomic_read(&cpu->clock_stopped)) {
         return true;
     }
     if (cpu->halted) {
@@ -694,6 +695,13 @@ static inline void cpu_handle_debug_exception(CPUState *cpu)
 
 static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
 {
+    if (qatomic_read(&cpu->clock_stopped) &&
+        cpu->exception_index < EXCP_INTERRUPT) {
+        /* Leave a synchronous exception pending until the clock resumes. */
+        *ret = EXCP_HALTED;
+        return true;
+    }
+
     if (cpu->exception_index < 0) {
 #ifndef CONFIG_USER_ONLY
         if (replay_has_exception()
@@ -785,6 +793,11 @@ static inline bool icount_exit_request(CPUState *cpu)
 static inline bool cpu_handle_interrupt(CPUState *cpu,
                                         TranslationBlock **last_tb)
 {
+    /* The clock may stop in a timer or MMIO callback inside cpu_exec(). */
+    if (qatomic_read(&cpu->clock_stopped)) {
+        return true;
+    }
+
     /*
      * If we have requested custom cflags with CF_NOIRQ we should
      * skip checking here. Any pending interrupts will get picked up
@@ -807,6 +820,10 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
 #else
     if (unlikely(cpu_test_interrupt(cpu, ~0))) {
         bql_lock();
+        if (qatomic_read(&cpu->clock_stopped)) {
+            bql_unlock();
+            return true;
+        }
         if (cpu_test_interrupt(cpu, CPU_INTERRUPT_DEBUG)) {
             cpu_reset_interrupt(cpu, CPU_INTERRUPT_DEBUG);
             cpu->exception_index = EXCP_DEBUG;
