@@ -106,3 +106,8 @@ Cortex-M qualification and controlled memory (D-130 tracking rule):
   registrations. The literal comparator registers provide storage only.
   Flash patch remapping, halting debug, and trace packet generation and
   transport are outside this model.
+* DGL-195.1.30.29.1, external private peripheral bus.
+  Expose native MMIO windows fitted wholly inside the external PPB
+  (0xe0040000 to 0xe00fffff) in each M-profile CPU container. Reject
+  unprivileged loads and stores locally and retain the PPB fallback
+  outside those windows. The native model owns device identification.

@@ -120,6 +120,7 @@ typedef struct DglProxyRegion {
     uint64_t base;
     uint64_t offset;   /* For a RAM-backed ROM device view, slice offset. */
     bool fault_on_error;
+    bool external_ppb;
 } DglProxyRegion;
 extern const char *dgl_desc_name;
 extern const MemoryRegionOps dgl_proxy_ops;

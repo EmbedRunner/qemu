@@ -578,6 +578,24 @@ static void dgl_build_proxy_regions(DglNodeMachineState *s, QList *regions)
         }
         memory_region_init_io(&r->mr, OBJECT(s), &dgl_proxy_ops, r, name, size);
         memory_region_add_subregion(get_system_memory(), r->base, &r->mr);
+        /*
+         * An M-profile container shadows board memory throughout the PPB.
+         * Expose explicitly fitted external PPB devices above its fallback,
+         * leaving internal core registers and unassigned addresses alone.
+         */
+        if (s->num_armv7m && r->base >= 0xe0040000 &&
+            r->base < 0xe0100000 && size <= 0xe0100000 - r->base) {
+            r->external_ppb = true;
+            for (unsigned i = 0; i < s->num_armv7m; i++) {
+                MemoryRegion *view = g_new0(MemoryRegion, 1);
+                g_autofree char *label = g_strdup_printf("%s.ppb%u", name, i);
+
+                memory_region_init_alias(view, OBJECT(s), label, &r->mr,
+                                         0, size);
+                memory_region_add_subregion_overlap(&s->armv7m[i].container,
+                                                    r->base, view, 0);
+            }
+        }
         dgl_map_aliases(s, d, "aliases", name, &r->mr, 0, size, false);
     }
 }

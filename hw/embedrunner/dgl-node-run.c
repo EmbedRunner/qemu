@@ -138,6 +138,9 @@ static MemTxResult dgl_proxy_read(void *opaque, hwaddr offset, uint64_t *value,
         return MEMTX_OK;
     }
     *value = 0;
+    if (r->external_ppb && attrs.user && !attrs.debug) {
+        return MEMTX_ERROR;
+    }
     return dgl_proxy_access(r, offset, value, size, false);
 }
 
@@ -145,6 +148,10 @@ static MemTxResult dgl_proxy_write(void *opaque, hwaddr offset, uint64_t value,
                                    unsigned size, MemTxAttrs attrs)
 {
     DglProxyRegion *r = opaque;
+
+    if (r->external_ppb && attrs.user && !attrs.debug) {
+        return MEMTX_ERROR;
+    }
     return dgl_proxy_access(r, offset - r->offset, &value, size, true);
 }
 
