@@ -162,6 +162,8 @@ typedef struct DisasContext {
     bool is_nonstreaming;
     /* True if MVE insns are definitely not predicated by VPR or LTPSIZE */
     bool mve_no_pred;
+    /* The only instruction in the opted-in nested handler's first TB. */
+    bool v7m_erratum_463764_entry;
     /* True if fine-grained traps are active */
     bool fgt_active;
     /* True if fine-grained trap on SVC is enabled */
@@ -367,6 +369,7 @@ static inline int curr_insn_len(DisasContext *s)
 #define DISAS_EXIT      DISAS_TARGET_9
 /* CPU state was modified dynamically; no need to exit, but do not chain. */
 #define DISAS_UPDATE_NOCHAIN  DISAS_TARGET_10
+#define DISAS_BX_EXCRET_463764 DISAS_TARGET_11
 
 void a64_translate_init(void);
 void gen_a64_update_pc(DisasContext *s, int64_t diff);

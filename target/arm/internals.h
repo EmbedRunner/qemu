@@ -70,6 +70,7 @@ static inline bool excp_is_internal(int excp)
         || excp == EXCP_DEBUG
         || excp == EXCP_HALTED
         || excp == EXCP_EXCEPTION_EXIT
+        || excp == EXCP_EXIT_463764
         || excp == EXCP_KERNEL_TRAP
         || excp == EXCP_SEMIHOST;
 }

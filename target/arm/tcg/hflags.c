@@ -119,6 +119,7 @@ static CPUARMTBFlags rebuild_hflags_m32(CPUARMState *env, int fp_el,
     if (arm_v7m_is_handler_mode(env)) {
         DP_TBFLAG_M32(flags, HANDLER, 1);
     }
+    DP_TBFLAG_M32(flags, ERRATUM_463764_ENTRY, env->v7m.erratum_463764_entry);
 
     /*
      * v8M always applies stack limit checks unless CCR.STKOFHFNMIGN

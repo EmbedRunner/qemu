@@ -8601,6 +8601,7 @@ void arm_log_exception(CPUState *cs)
             [EXCP_FIQ] = "FIQ",
             [EXCP_BKPT] = "Breakpoint",
             [EXCP_EXCEPTION_EXIT] = "QEMU v7M exception exit",
+            [EXCP_EXIT_463764] = "QEMU v7M first-instruction exception exit",
             [EXCP_KERNEL_TRAP] = "QEMU intercept of kernel commpage",
             [EXCP_HVC] = "Hypervisor Call",
             [EXCP_HYP_TRAP] = "Hypervisor Trap",

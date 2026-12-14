@@ -974,6 +974,13 @@ static void v7m_exception_taken(ARMCPU *cpu, uint32_t lr, bool dotailchain,
     if (!cpu->m_erratum_563915) {
         env->event_register = true;
     }
+    if (cpu->m_erratum_463764) {
+        env->v7m.erratum_463764_entry =
+            !dotailchain && !ignore_stackfaults &&
+            CPU(cpu)->exception_index == EXCP_IRQ &&
+            (env->v7m.scr[M_REG_NS] & R_V7M_SCR_SLEEPONEXIT_MASK) &&
+            armv7m_nvic_only_active_handler(env->nvic);
+    }
     armv7m_nvic_acknowledge_irq(env->nvic);
 
     /* Switch to target security state -- must do this before writing SPSEL */
@@ -1374,7 +1381,7 @@ static bool v7m_push_stack(ARMCPU *cpu)
     return !stacked_ok;
 }
 
-static void do_v7m_exception_exit(ARMCPU *cpu)
+static void do_v7m_exception_exit(ARMCPU *cpu, bool first_bx)
 {
     CPUState *cs = CPU(cpu);
     CPUARMState *env = &cpu->env;
@@ -1925,7 +1932,16 @@ static void do_v7m_exception_exit(ARMCPU *cpu)
     }
     qemu_log_mask(CPU_LOG_INT, "...successful exception return\n");
 
-    if (cpu->m_sleep_prepare && !return_to_handler &&
+    if (first_bx && return_to_handler &&
+        (env->v7m.scr[M_REG_NS] & R_V7M_SCR_SLEEPONEXIT_MASK) &&
+        armv7m_nvic_only_active_handler(env->nvic)) {
+        /*
+         * The interrupted handler has resumed architecturally. Only a
+         * subsequent preemption can let it execute another instruction.
+         */
+        env->halt_reason = HALT_ERRATUM_463764;
+        cpu_interrupt(cs, CPU_INTERRUPT_HALT);
+    } else if (cpu->m_sleep_prepare && !return_to_handler &&
         (env->v7m.scr[M_REG_NS] & R_V7M_SCR_SLEEPONEXIT_MASK) &&
         !cpu_has_work(cs) && cpu->m_sleep_prepare(cpu->m_sleep_opaque, false)) {
         /* Halt before executing the first instruction back in Thread mode. */
@@ -2408,6 +2424,7 @@ void arm_v7m_cpu_do_interrupt(CPUState *cs)
     case EXCP_IRQ:
         break;
     case EXCP_EXCEPTION_EXIT:
+    case EXCP_EXIT_463764:
         if (env->regs[15] < EXC_RETURN_MIN_MAGIC) {
             /* Must be v8M security extension function return */
             assert(env->regs[15] >= FNC_RETURN_MIN_MAGIC);
@@ -2416,7 +2433,7 @@ void arm_v7m_cpu_do_interrupt(CPUState *cs)
                 return;
             }
         } else {
-            do_v7m_exception_exit(cpu);
+            do_v7m_exception_exit(cpu, cs->exception_index == EXCP_EXIT_463764);
             return;
         }
         break;

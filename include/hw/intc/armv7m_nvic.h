@@ -196,6 +196,8 @@ int armv7m_nvic_raw_execution_priority(NVICState *s);
  */
 bool armv7m_nvic_neg_prio_requested(NVICState *s, bool secure);
 bool armv7m_nvic_can_take_pending_exception(NVICState *s);
+/* Whether the current Armv7-M handler is the only active exception. */
+bool armv7m_nvic_only_active_handler(NVICState *s);
 bool armv7m_nvic_can_take_pending_nmi(NVICState *s);
 
 #endif

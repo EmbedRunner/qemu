@@ -65,6 +65,7 @@
 #define EXCP_VINMI          27
 #define EXCP_VFNMI          28
 #define EXCP_MON_TRAP       29   /* AArch32 trap to Monitor mode */
+#define EXCP_EXIT_463764    30   /* BX at the entry of a nested v7M handler */
 /* NB: add new EXCP_ defines to the array in arm_log_exception() too */
 
 #define ARMV7M_EXCP_RESET   1
@@ -238,7 +239,8 @@ typedef enum {
     HALT_WFE,
     /* M-profile Lockup, possibly preemptible by NMI at priority -1. */
     HALT_LOCKUP,
-    HALT_LOCKUP_NMI
+    HALT_LOCKUP_NMI,
+    HALT_ERRATUM_463764
 } ARMHaltReason;
 
 typedef struct CPUArchState {
@@ -643,6 +645,7 @@ typedef struct CPUArchState {
         uint32_t nsacr;
         uint32_t ltpsize;
         uint32_t vpr;
+        bool erratum_463764_entry;
     } v7m;
 
     /* Information associated with an exception about to be taken:
@@ -1057,6 +1060,8 @@ struct ArchCPU {
 
     /* Cortex-M3 erratum 563915: exception entry and return omit the event. */
     bool m_erratum_563915;
+    bool m_erratum_463764;
+    bool m_erratum_463764_halted; /* Migration copy of the halt reason. */
 
     /* Optional M-profile wait handshake with the system power controller. */
     bool (*m_sleep_prepare)(void *opaque, bool wfe);
@@ -2545,6 +2550,8 @@ FIELD(TBFLAG_M32, FPCCR_S_WRONG, 4, 1)          /* Not cached. */
 FIELD(TBFLAG_M32, MVE_NO_PRED, 5, 1)            /* Not cached. */
 /* Set if in secure mode */
 FIELD(TBFLAG_M32, SECURE, 6, 1)
+/* First handler instruction potentially subject to erratum 463764. */
+FIELD(TBFLAG_M32, ERRATUM_463764_ENTRY, 7, 1)
 
 /*
  * Bit usage when in AArch64 state

@@ -122,6 +122,14 @@ static bool nvic_rettobase(NVICState *s)
     return 1;
 }
 
+bool armv7m_nvic_only_active_handler(NVICState *s)
+{
+    int exc = s->cpu->env.v7m.exception;
+
+    return exc > ARMV7M_EXCP_RESET && exc < s->num_irq &&
+           s->vectors[exc].active && nvic_rettobase(s);
+}
+
 /* Return the value of the ISCR ISRPENDING bit:
  * 1 if an external interrupt is pending
  * 0 if no external interrupt is pending

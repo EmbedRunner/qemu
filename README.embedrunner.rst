@@ -109,6 +109,10 @@ Cortex-M qualification and controlled memory (D-130 tracking rule):
 * DGL-195.1.31.9.30.2, D-100 CPU integration and D-169 opt-in.
   The ``armv7m`` property ``erratum-563915`` suppresses exception entry and
   return events while preserving the explicit event and SEVONPEND paths.
+* DGL-195.1.31.9.30.6, D-100 CPU integration and D-169 opt-in.
+  The ``armv7m`` property ``erratum-463764`` can stall an interrupted
+  handler after a nested return-only BX under SLEEPONEXIT. A preempting
+  interrupt releases the stall. Save state retains pending entry and stall.
 * DGL-195.1.30.29.1, external private peripheral bus.
   Expose native MMIO windows fitted wholly inside the external PPB
   (0xe0040000 to 0xe00fffff) in each M-profile CPU container. Reject

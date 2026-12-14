@@ -166,6 +166,16 @@ static bool arm_cpu_has_work(CPUState *cs)
 #endif
     }
 
+    if (unlikely(cpu->env.halt_reason == HALT_ERRATUM_463764)) {
+#ifdef CONFIG_TCG
+        return !qatomic_read(&cs->clock_stopped) &&
+               cpu_test_interrupt(cs, CPU_INTERRUPT_HARD) &&
+               armv7m_nvic_can_take_pending_exception(cpu->env.nvic);
+#else
+        return false;
+#endif
+    }
+
     if (cpu->m_sleep_held && qatomic_read(cpu->m_sleep_held)) {
         return false;
     }

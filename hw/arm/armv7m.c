@@ -538,6 +538,13 @@ static void armv7m_realize(DeviceState *dev, Error **errp)
     s->cpu->env.nvic = &s->nvic;
     s->nvic.cpu = s->cpu;
     s->cpu->m_erratum_563915 = s->erratum_563915;
+    if (s->erratum_463764 &&
+        (!arm_feature(&s->cpu->env, ARM_FEATURE_V7) ||
+         arm_feature(&s->cpu->env, ARM_FEATURE_V8))) {
+        error_setg(errp, "armv7m: erratum-463764 requires Armv7-M");
+        return;
+    }
+    s->cpu->m_erratum_463764 = s->erratum_463764;
     if (s->enable_sleep_signals) {
         if (!arm_feature(&s->cpu->env, ARM_FEATURE_V7) ||
             arm_feature(&s->cpu->env, ARM_FEATURE_M_SECURITY)) {
@@ -800,6 +807,7 @@ static const Property armv7m_properties[] = {
     DEFINE_PROP_BOOL("enable-sleep-signals", ARMv7MState, enable_sleep_signals,
                      false),
     DEFINE_PROP_BOOL("erratum-563915", ARMv7MState, erratum_563915, false),
+    DEFINE_PROP_BOOL("erratum-463764", ARMv7MState, erratum_463764, false),
     DEFINE_PROP_BOOL("stop-on-no-cpu-clock", ARMv7MState, stop_on_no_cpu_clock,
                      false),
     DEFINE_PROP_BOOL("start-powered-off", ARMv7MState, start_powered_off,

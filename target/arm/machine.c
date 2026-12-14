@@ -528,6 +528,51 @@ static const VMStateDescription vmstate_event = {
     }
 };
 
+static bool erratum_463764_needed(void *opaque)
+{
+    ARMCPU *cpu = opaque;
+
+    return cpu->m_erratum_463764 &&
+           (cpu->env.v7m.erratum_463764_entry ||
+            cpu->env.halt_reason == HALT_ERRATUM_463764);
+}
+
+static int erratum_463764_pre_save(void *opaque)
+{
+    ARMCPU *cpu = opaque;
+
+    cpu->m_erratum_463764_halted = cpu->env.halt_reason == HALT_ERRATUM_463764;
+    return 0;
+}
+
+static int erratum_463764_post_load(void *opaque, int version_id)
+{
+    ARMCPU *cpu = opaque;
+
+    if (!cpu->m_erratum_463764 ||
+        (cpu->m_erratum_463764_halted && cpu->env.v7m.erratum_463764_entry)) {
+        return -EINVAL;
+    }
+    if (cpu->m_erratum_463764_halted) {
+        cpu->env.halt_reason = HALT_ERRATUM_463764;
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_erratum_463764 = {
+    .name = "cpu/m/erratum-463764",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = erratum_463764_needed,
+    .pre_save = erratum_463764_pre_save,
+    .post_load = erratum_463764_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(env.v7m.erratum_463764_entry, ARMCPU),
+        VMSTATE_BOOL(m_erratum_463764_halted, ARMCPU),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_m = {
     .name = "cpu/m",
     .version_id = 4,
@@ -555,6 +600,7 @@ static const VMStateDescription vmstate_m = {
         &vmstate_m_v8m,
         &vmstate_m_fp,
         &vmstate_m_mve,
+        &vmstate_erratum_463764,
         NULL
     }
 };
@@ -1058,6 +1104,12 @@ static int cpu_pre_load(void *opaque)
      * irq-line-state subsection in the incoming migration state.
      */
     env->irq_line_state = UINT32_MAX;
+
+    /* Loading an older or non-triggering snapshot must discard the latch. */
+    env->v7m.erratum_463764_entry = false;
+    if (env->halt_reason == HALT_ERRATUM_463764) {
+        env->halt_reason = NOT_HALTED;
+    }
 
     if (tcg_enabled() || hvf_enabled()) {
         pmu_op_start(env);

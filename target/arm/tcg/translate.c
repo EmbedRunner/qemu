@@ -828,7 +828,8 @@ static inline void gen_bx_excret_final_code(DisasContext *s)
      * this instruction (compare SWI, HVC, SMC handling).
      */
     gen_ss_advance(s);
-    gen_exception_internal(EXCP_EXCEPTION_EXIT);
+    gen_exception_internal(s->base.is_jmp == DISAS_BX_EXCRET_463764 ?
+                           EXCP_EXIT_463764 : EXCP_EXCEPTION_EXIT);
 }
 
 static inline void gen_bxns(DisasContext *s, int rm)
@@ -1318,7 +1319,8 @@ static void gen_goto_ptr(void)
  */
 static void gen_goto_tb(DisasContext *s, unsigned tb_slot_idx, int64_t diff)
 {
-    if (translator_use_goto_tb(&s->base, s->pc_curr + diff)) {
+    if (!s->v7m_erratum_463764_entry &&
+        translator_use_goto_tb(&s->base, s->pc_curr + diff)) {
         /*
          * For pcrel, the pc must always be up-to-date on entry to
          * the linked TB, so that it can use simple additions for all
@@ -3515,6 +3517,9 @@ static bool trans_BX(DisasContext *s, arg_BX *a)
         return false;
     }
     gen_bx_excret(s, load_reg(s, a->rm));
+    if (s->v7m_erratum_463764_entry && s->base.is_jmp == DISAS_BX_EXCRET) {
+        s->base.is_jmp = DISAS_BX_EXCRET_463764;
+    }
     return true;
 }
 
@@ -6423,6 +6428,7 @@ static void arm_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     dc->pstate_il = EX_TBFLAG_ANY(tb_flags, PSTATE__IL);
     dc->fgt_active = EX_TBFLAG_ANY(tb_flags, FGT_ACTIVE);
     dc->fgt_svc = EX_TBFLAG_ANY(tb_flags, FGT_SVC);
+    dc->v7m_erratum_463764_entry = false;
 
     if (arm_feature(env, ARM_FEATURE_M)) {
         dc->vfp_enabled = 1;
@@ -6434,6 +6440,8 @@ static void arm_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
             EX_TBFLAG_M32(tb_flags, NEW_FP_CTXT_NEEDED);
         dc->v7m_lspact = EX_TBFLAG_M32(tb_flags, LSPACT);
         dc->mve_no_pred = EX_TBFLAG_M32(tb_flags, MVE_NO_PRED);
+        dc->v7m_erratum_463764_entry =
+            EX_TBFLAG_M32(tb_flags, ERRATUM_463764_ENTRY);
     } else {
         dc->sctlr_b = EX_TBFLAG_A32(tb_flags, SCTLR__B);
         dc->hstr_active = EX_TBFLAG_A32(tb_flags, HSTR_ACTIVE);
@@ -6469,8 +6477,8 @@ static void arm_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
 
     dc->page_start = dc->base.pc_first & TARGET_PAGE_MASK;
 
-    /* If architectural single step active, limit to 1.  */
-    if (dc->ss_active) {
+    /* The first instruction of a qualifying ISR gets a separate TB. */
+    if (dc->ss_active || dc->v7m_erratum_463764_entry) {
         dc->base.max_insns = 1;
     }
 
@@ -6485,6 +6493,18 @@ static void arm_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
 static void arm_tr_tb_start(DisasContextBase *dcbase, CPUState *cpu)
 {
     DisasContext *dc = container_of(dcbase, DisasContext, base);
+
+    if (dc->v7m_erratum_463764_entry) {
+        /*
+         * Consume the marker when this TB executes. A branch back to the
+         * vector will use the normal TB, regardless of the new target.
+         */
+        QEMU_BUILD_BUG_ON(sizeof_field(CPUARMState,
+                                       v7m.erratum_463764_entry) != 1);
+        tcg_gen_st8_i32(tcg_constant_i32(0), tcg_env,
+                        offsetof(CPUARMState, v7m.erratum_463764_entry));
+        gen_rebuild_hflags(dc, false);
+    }
 
     /* A note on handling of the condexec (IT) bits:
      *
@@ -6837,7 +6857,8 @@ static void arm_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
        instruction was a conditional branch or trap, and the PC has
        already been written.  */
     gen_set_condexec(dc);
-    if (dc->base.is_jmp == DISAS_BX_EXCRET) {
+    if (dc->base.is_jmp == DISAS_BX_EXCRET ||
+        dc->base.is_jmp == DISAS_BX_EXCRET_463764) {
         /* Exception return branches need some special case code at the
          * end of the TB, which is complex enough that it has to
          * handle the single-step vs not and the condition-failed
