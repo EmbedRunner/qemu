@@ -1055,6 +1055,9 @@ struct ArchCPU {
     /* Optional M-profile debug resources exposed to guest firmware. */
     DglCoreSightState *m_debug;
 
+    /* Cortex-M3 erratum 563915: exception entry and return omit the event. */
+    bool m_erratum_563915;
+
     /* Optional M-profile wait handshake with the system power controller. */
     bool (*m_sleep_prepare)(void *opaque, bool wfe);
     void *m_sleep_opaque;

@@ -69,6 +69,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(ARMv7MState, ARMV7M)
  *   is the CPU model value)
  * + Property "systick-calib": fixed SysTick CALIB value for each bank
  *   (default is calculated from refclk)
+ * + Property "erratum-563915": omit the Cortex-M3 exception entry and return
+ *   contributions to the event register. Defaults false.
  * + Property "enable-sleep-signals": enable GPIO sleep-controller handoff.
  *   Outputs "deep-wfi" and "deep-wfe" request deep sleep by pulsing high.
  *   The CPU remains held until input "sleep-hold" goes low or a pulse on
@@ -145,6 +147,7 @@ struct ARMv7MState {
     uint32_t systick_calib;
     bool enable_bitband;
     bool enable_sleep_signals;
+    bool erratum_563915;
     bool stop_on_no_cpu_clock;
     bool start_powered_off;
     bool vfp;
