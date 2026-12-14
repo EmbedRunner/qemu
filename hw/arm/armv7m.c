@@ -559,6 +559,7 @@ static void armv7m_realize(DeviceState *dev, Error **errp)
     qdev_pass_gpios(DEVICE(&s->nvic), dev, "SYSRESETREQ");
     qdev_pass_gpios(DEVICE(&s->nvic), dev, "NMI");
     qdev_pass_gpios(DEVICE(&s->nvic), dev, "level-nmi");
+    qdev_init_gpio_out_named(dev, &s->cpu->m_txev, "txev", 1);
 
     if (s->enable_sleep_signals) {
         qdev_init_gpio_out_named(dev, &s->deep_wfi, "deep-wfi", 1);

@@ -18,6 +18,9 @@
  */
 #include "qemu/osdep.h"
 #include "qemu/main-loop.h"
+#ifndef CONFIG_USER_ONLY
+#include "hw/core/irq.h"
+#endif
 #include "cpu.h"
 #include "exec/target_page.h"
 #include "helper.h"
@@ -489,6 +492,13 @@ void HELPER(sev)(CPUARMState *env)
             qemu_cpu_kick(cs);
         }
     }
+#ifndef CONFIG_USER_ONLY
+    /* Only the issuing CPU sends TXEV, even when SEV wakes its peers. */
+    if (env_archcpu(env)->m_txev) {
+        BQL_LOCK_GUARD();
+        qemu_irq_pulse(env_archcpu(env)->m_txev);
+    }
+#endif
 }
 
 #ifndef CONFIG_USER_ONLY

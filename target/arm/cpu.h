@@ -1048,6 +1048,9 @@ struct ArchCPU {
     uint32_t m_reset_vector_address;
     bool m_reset_vector_address_set;
 
+    /* M-profile TXEV indication. The board controls physical pulse timing. */
+    qemu_irq m_txev;
+
     /* Optional M-profile wait handshake with the system power controller. */
     bool (*m_sleep_prepare)(void *opaque, bool wfe);
     void *m_sleep_opaque;

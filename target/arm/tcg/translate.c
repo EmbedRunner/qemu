@@ -3264,6 +3264,10 @@ static bool trans_SEV(DisasContext *s, arg_SEV *a)
 #ifndef CONFIG_USER_ONLY
     if (arm_dc_feature(s, ARM_FEATURE_M) ||
         arm_dc_feature(s, ARM_FEATURE_V6K)) {
+        /* An M-profile TXEV sink can schedule timers or assert an IRQ. */
+        if (arm_dc_feature(s, ARM_FEATURE_M)) {
+            translator_io_start(&s->base);
+        }
         gen_helper_sev(tcg_env);
     }
 #endif

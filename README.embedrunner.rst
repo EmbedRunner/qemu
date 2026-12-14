@@ -94,3 +94,6 @@ Cortex-M qualification and controlled memory (D-130 tracking rule):
 * DGL-195.1.31.1.4, Armv7-M lockup and reset recovery.
   Allow NMI to preempt priority -1 lockup and retain both lockup states
   across snapshots. Priority -2 lockup waits for reset.
+* DGL-195.1.31.7.4, D-100 CPU integration, M-profile TXEV output.
+  A connected core reports each SEV through a GPIO pulse. The native
+  receiver handles pin selection and physical timing.
