@@ -155,6 +155,7 @@ typedef struct CPUARMTBFlags {
 typedef struct ARMMMUFaultInfo ARMMMUFaultInfo;
 
 typedef struct NVICState NVICState;
+typedef struct DglCoreSightState DglCoreSightState;
 
 /*
  * Enum for indexing vfp.fp_status[].
@@ -1050,6 +1051,9 @@ struct ArchCPU {
 
     /* M-profile TXEV indication. The board controls physical pulse timing. */
     qemu_irq m_txev;
+
+    /* Optional M-profile debug resources exposed to guest firmware. */
+    DglCoreSightState *m_debug;
 
     /* Optional M-profile wait handshake with the system power controller. */
     bool (*m_sleep_prepare)(void *opaque, bool wfe);

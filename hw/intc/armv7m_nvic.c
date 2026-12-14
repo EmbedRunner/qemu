@@ -15,6 +15,7 @@
 #include "hw/core/sysbus.h"
 #include "migration/vmstate.h"
 #include "qemu/timer.h"
+#include "hw/arm/dgl_coresight.h"
 #include "hw/intc/armv7m_nvic.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
@@ -990,6 +991,10 @@ bool armv7m_nvic_get_ready_status(NVICState *s, int irq, bool secure)
     if (irq == ARMV7M_EXCP_HARD) {
         return running > -1;
     }
+    if (irq == ARMV7M_EXCP_DEBUG && s->cpu->m_debug &&
+        !(s->cpu->m_debug->demcr & DGL_DEMCR_MON_EN)) {
+        return false;
+    }
 
     vec = (banked && secure) ? &s->sec_vectors[irq] : &s->vectors[irq];
 
@@ -1055,6 +1060,27 @@ static void nvic_level_nmi(void *opaque, int n, int level)
             armv7m_nvic_set_pending(s, ARMV7M_EXCP_NMI, false);
         }
     }
+}
+
+void armv7m_nvic_clear_debug_pending(NVICState *s)
+{
+    armv7m_nvic_clear_pending(s, ARMV7M_EXCP_DEBUG, false);
+}
+
+void armv7m_nvic_bkpt(NVICState *s)
+{
+    CPUARMState *env = &s->cpu->env;
+
+    if (s->cpu->m_debug) {
+        env->v7m.dfsr |= R_V7M_DFSR_BKPT_MASK;
+        if (!armv7m_nvic_get_ready_status(s, ARMV7M_EXCP_DEBUG, false)) {
+            env->v7m.hfsr |= R_V7M_HFSR_DEBUGEVT_MASK;
+            armv7m_nvic_set_pending(s, ARMV7M_EXCP_HARD, false);
+            return;
+        }
+    }
+
+    armv7m_nvic_set_pending(s, ARMV7M_EXCP_DEBUG, false);
 }
 
 static uint32_t nvic_readl(NVICState *s, uint32_t offset, MemTxAttrs attrs)
@@ -1314,6 +1340,15 @@ static uint32_t nvic_readl(NVICState *s, uint32_t offset, MemTxAttrs attrs)
         return cpu->env.v7m.hfsr;
     case 0xd30: /* Debug Fault Status.  */
         return cpu->env.v7m.dfsr;
+    case 0xdfc: /* Debug Exception and Monitor Control */
+        if (cpu->m_debug) {
+            val = cpu->m_debug->demcr;
+            if (s->vectors[ARMV7M_EXCP_DEBUG].pending) {
+                val |= DGL_DEMCR_MON_PEND;
+            }
+            return val;
+        }
+        goto bad_offset;
     case 0xd34: /* MMFAR MemManage Fault Address */
         if (!arm_feature(&cpu->env, ARM_FEATURE_M_MAIN)) {
             goto bad_offset;
@@ -1883,6 +1918,20 @@ static void nvic_writel(NVICState *s, uint32_t offset, uint32_t value,
     case 0xd30: /* Debug Fault Status.  */
         cpu->env.v7m.dfsr &= ~value; /* W1C */
         break;
+    case 0xdfc: /* Debug Exception and Monitor Control */
+        if (cpu->m_debug) {
+            dgl_coresight_set_demcr(cpu->m_debug, value);
+            /* Software can pend DebugMonitor independently of MON_EN. */
+            if (value & DGL_DEMCR_MON_PEND) {
+                nvic_update_pending_state(s, &s->vectors[ARMV7M_EXCP_DEBUG],
+                                          ARMV7M_EXCP_DEBUG, 1);
+                nvic_irq_update(s);
+            } else {
+                armv7m_nvic_clear_pending(s, ARMV7M_EXCP_DEBUG, false);
+            }
+            break;
+        }
+        goto bad_offset;
     case 0xd34: /* Mem Manage Address.  */
         if (!arm_feature(&cpu->env, ARM_FEATURE_M_MAIN)) {
             goto bad_offset;
@@ -2701,8 +2750,8 @@ static void armv7m_nvic_reset_hold(Object *obj, ResetType type)
     s->vectors[ARMV7M_EXCP_PENDSV].enabled = 1;
     s->vectors[ARMV7M_EXCP_SYSTICK].enabled = 1;
 
-    /* DebugMonitor is enabled via DEMCR.MON_EN */
-    s->vectors[ARMV7M_EXCP_DEBUG].enabled = 0;
+    /* MON_EN gates debug events, while software may always set MON_PEND. */
+    s->vectors[ARMV7M_EXCP_DEBUG].enabled = s->cpu->m_debug != NULL;
 
     resetprio = arm_feature(&s->cpu->env, ARM_FEATURE_V8) ? -4 : -3;
     s->vectors[ARMV7M_EXCP_RESET].prio = resetprio;

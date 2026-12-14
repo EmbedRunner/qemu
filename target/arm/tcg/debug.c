@@ -631,6 +631,11 @@ void hw_watchpoint_update_all(ARMCPU *cpu)
     int i;
     CPUARMState *env = &cpu->env;
 
+    if (cpu->m_debug) {
+        /* M-profile comparator registrations are maintained by CoreSight. */
+        return;
+    }
+
     /*
      * Completely clear out existing QEMU watchpoints and our array, to
      * avoid possible stale entries following migration load.
@@ -733,6 +738,11 @@ void hw_breakpoint_update_all(ARMCPU *cpu)
 {
     int i;
     CPUARMState *env = &cpu->env;
+
+    if (cpu->m_debug) {
+        /* M-profile comparator registrations are maintained by CoreSight. */
+        return;
+    }
 
     /*
      * Completely clear out existing QEMU breakpoints and our array, to

@@ -97,3 +97,12 @@ Cortex-M qualification and controlled memory (D-130 tracking rule):
 * DGL-195.1.31.7.4, D-100 CPU integration, M-profile TXEV output.
   A connected core reports each SEV through a GPIO pulse. The native
   receiver handles pin selection and physical timing.
+* DGL-195.1.31.1.8, D-170 CPU integration, guest Armv7-M CoreSight.
+  Optional comparator counts expose DWT register and HCLK-time cycle
+  counting, data address watchpoints, FPBv1 code breakpoints and
+  DebugMonitor on the guest CPU. Host debug events retain precedence.
+  The debug-power input distinguishes a Local reset from debug domain
+  power loss. Snapshots retain the registers and rebuild the comparator
+  registrations. The literal comparator registers provide storage only.
+  Flash patch remapping, halting debug, and trace packet generation and
+  transport are outside this model.

@@ -175,6 +175,8 @@ int armv7m_nvic_complete_irq(NVICState *s, int irq, bool secure);
  * RDY bit for it in the FPCCR is set.
  */
 bool armv7m_nvic_get_ready_status(NVICState *s, int irq, bool secure);
+void armv7m_nvic_bkpt(NVICState *s);
+void armv7m_nvic_clear_debug_pending(NVICState *s);
 /**
  * armv7m_nvic_raw_execution_priority: return the raw execution priority
  * @s: the NVIC

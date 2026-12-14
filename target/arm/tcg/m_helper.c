@@ -2397,7 +2397,7 @@ void arm_v7m_cpu_do_interrupt(CPUState *cs)
         qemu_plugin_vcpu_hostcall_cb(cs, last_pc);
         return;
     case EXCP_BKPT:
-        armv7m_nvic_set_pending(env->nvic, ARMV7M_EXCP_DEBUG, false);
+        armv7m_nvic_bkpt(env->nvic);
         break;
     case EXCP_IRQ:
         break;

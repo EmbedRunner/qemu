@@ -15,7 +15,88 @@
 
 #if !defined(CONFIG_USER_ONLY)
 
+#include "accel/tcg/cpu-loop.h"
+#include "accel/tcg/probe.h"
+#include "exec/breakpoint.h"
+#include "hw/arm/dgl_coresight.h"
 #include "hw/intc/armv7m_nvic.h"
+#include "qemu/main-loop.h"
+
+static bool arm_v7m_debug_check_breakpoint(CPUState *cs)
+{
+    ARMCPU *cpu = ARM_CPU(cs);
+    CPUARMState *env = &cpu->env;
+    void *host;
+
+    if (!cpu->m_debug) {
+        return arm_debug_check_breakpoint(cs);
+    }
+    if (!env->thumb ||
+        !armv7m_nvic_get_ready_status(env->nvic, ARMV7M_EXCP_DEBUG, false)) {
+        return false;
+    }
+
+    /* A fetch refused by the MPU or physical mapping wins over FPB. */
+    probe_access_flags(env, env->regs[15], 2, MMU_INST_FETCH,
+                       arm_cpu_mmu_index(cs, true), true, &host, 0);
+    return host != NULL;
+}
+
+static bool arm_v7m_debug_check_watchpoint(CPUState *cs, CPUWatchpoint *wp)
+{
+    ARMCPU *cpu = ARM_CPU(cs);
+    NVICState *nvic = cpu->env.nvic;
+
+    if (!cpu->m_debug) {
+        return arm_debug_check_watchpoint(cs, wp);
+    }
+
+    /* Set MATCHED even when Monitor delivery is blocked. */
+    return dgl_coresight_watchpoint_matches(cpu->m_debug, wp) &&
+           !cpu_single_stepping(cs) &&
+           armv7m_nvic_get_ready_status(nvic, ARMV7M_EXCP_DEBUG, false);
+}
+
+static void arm_v7m_debug_excp_handler(CPUState *cs)
+{
+    ARMCPU *cpu = ARM_CPU(cs);
+    CPUARMState *env = &cpu->env;
+    CPUWatchpoint *wp = cs->watchpoint_hit;
+    uint32_t dfsr;
+
+    if (!cpu->m_debug) {
+        arm_debug_excp_handler(cs);
+        return;
+    }
+
+    /*
+     * Guest architectural comparators share TCG hooks with host debugging.
+     * GDB events take precedence and keep the usual EXCP_DEBUG exit.
+     */
+    if (wp) {
+        if (!(wp->flags & BP_CPU)) {
+            return;
+        }
+        cs->watchpoint_hit = NULL;
+        wp->flags &= ~BP_WATCHPOINT_HIT;
+        dfsr = R_V7M_DFSR_DWTTRAP_MASK;
+    } else {
+        if (cpu_single_stepping(cs) ||
+            cpu_breakpoint_test(cs, env->regs[15], BP_GDB) ||
+            !cpu_breakpoint_test(cs, env->regs[15], BP_CPU)) {
+            return;
+        }
+        dfsr = R_V7M_DFSR_BKPT_MASK;
+    }
+
+    bql_lock();
+    if (armv7m_nvic_get_ready_status(env->nvic, ARMV7M_EXCP_DEBUG, false)) {
+        env->v7m.dfsr |= dfsr;
+        armv7m_nvic_set_pending(env->nvic, ARMV7M_EXCP_DEBUG, false);
+    }
+    bql_unlock();
+    cpu_loop_exit_noexc(cs);
+}
 
 static bool arm_v7m_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
 {
@@ -254,7 +335,11 @@ static const TCGCPUOps arm_v7m_tcg_ops = {
     .translate_code = arm_translate_code,
     .get_tb_cpu_state = arm_get_tb_cpu_state,
     .synchronize_from_tb = arm_cpu_synchronize_from_tb,
+#ifdef CONFIG_USER_ONLY
     .debug_excp_handler = arm_debug_excp_handler,
+#else
+    .debug_excp_handler = arm_v7m_debug_excp_handler,
+#endif
     .restore_state_to_opc = arm_restore_state_to_opc,
     .mmu_index = arm_cpu_mmu_index,
 
@@ -271,8 +356,8 @@ static const TCGCPUOps arm_v7m_tcg_ops = {
     .do_transaction_failed = arm_cpu_do_transaction_failed,
     .do_unaligned_access = arm_cpu_do_unaligned_access,
     .adjust_watchpoint_address = arm_adjust_watchpoint_address,
-    .debug_check_watchpoint = arm_debug_check_watchpoint,
-    .debug_check_breakpoint = arm_debug_check_breakpoint,
+    .debug_check_watchpoint = arm_v7m_debug_check_watchpoint,
+    .debug_check_breakpoint = arm_v7m_debug_check_breakpoint,
 #endif /* !CONFIG_USER_ONLY */
 };
 

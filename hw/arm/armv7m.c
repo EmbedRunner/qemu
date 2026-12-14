@@ -254,6 +254,10 @@ static void armv7m_cpuclk_update(void *opaque, ClockEvent event)
 {
     ARMv7MState *s = opaque;
 
+    if (s->cpu && s->cpu->m_debug && s->coresight.dwt_comparators) {
+        dgl_dwt_set_hclk(&s->coresight.dwt, clock_get_hz(s->cpuclk));
+    }
+
     if (s->stop_on_no_cpu_clock && s->cpu) {
         CPUState *cs = CPU(s->cpu);
         bool stopped = !clock_is_enabled(s->cpuclk);
@@ -453,6 +457,13 @@ static void armv7m_realize(DeviceState *dev, Error **errp)
         return;
     }
 
+    if (s->coresight.dwt_comparators > DGL_DWT_MAX_COMPARATORS ||
+        s->coresight.fpb_code_comparators > DGL_FPB_MAX_CODE ||
+        s->coresight.fpb_literal_comparators > DGL_FPB_MAX_LITERAL) {
+        error_setg(errp, "armv7m: guest debug comparator count out of range");
+        return;
+    }
+
     memory_region_add_subregion_overlap(&s->container, 0, s->board_memory, -1);
 
     s->cpu = ARM_CPU(object_new_with_props(s->cpu_type, OBJECT(s), "cpu",
@@ -539,6 +550,18 @@ static void armv7m_realize(DeviceState *dev, Error **errp)
         s->cpu->m_sleep_released = &s->sleep_released;
     }
 
+    if (s->coresight.dwt_comparators || s->coresight.fpb_code_comparators ||
+        s->coresight.fpb_literal_comparators) {
+        if (!arm_feature(&s->cpu->env, ARM_FEATURE_V7) ||
+            arm_feature(&s->cpu->env, ARM_FEATURE_V8)) {
+            error_setg(errp, "armv7m: guest debug resources require Armv7-M");
+            return;
+        }
+        s->cpu->m_debug = &s->coresight;
+        s->coresight.cpu = s->cpu;
+        dgl_dwt_init(&s->coresight.dwt, s->coresight.dwt_comparators);
+    }
+
     if (!qdev_realize(DEVICE(s->cpu), NULL, errp)) {
         return;
     }
@@ -560,6 +583,9 @@ static void armv7m_realize(DeviceState *dev, Error **errp)
     qdev_pass_gpios(DEVICE(&s->nvic), dev, "NMI");
     qdev_pass_gpios(DEVICE(&s->nvic), dev, "level-nmi");
     qdev_init_gpio_out_named(dev, &s->cpu->m_txev, "txev", 1);
+    qdev_init_gpio_in_named_with_opaque(dev, dgl_coresight_power_input,
+                                       &s->coresight, "debug-power", 1);
+
 
     if (s->enable_sleep_signals) {
         qdev_init_gpio_out_named(dev, &s->deep_wfi, "deep-wfi", 1);
@@ -624,6 +650,20 @@ static void armv7m_realize(DeviceState *dev, Error **errp)
                           "nvic-default", 0x100000);
     memory_region_add_subregion_overlap(&s->container, 0xe0000000,
                                         &s->defaultmem, -1);
+
+    if (s->coresight.dwt_comparators) {
+        memory_region_init_io(&s->dwtmem, OBJECT(s), &dgl_coresight_dwt_ops,
+                              &s->coresight, "dwt", DGL_DWT_SIZE);
+        memory_region_add_subregion_overlap(&s->container, 0xe0001000,
+                                            &s->dwtmem, 0);
+    }
+    if (s->coresight.fpb_code_comparators ||
+        s->coresight.fpb_literal_comparators) {
+        memory_region_init_io(&s->fpbmem, OBJECT(s), &dgl_coresight_fpb_ops,
+                              &s->coresight, "fpb", DGL_FPB_SIZE);
+        memory_region_add_subregion_overlap(&s->container, 0xe0002000,
+                                            &s->fpbmem, 0);
+    }
 
     /* Wire the NVIC up to the CPU */
     sbd = SYS_BUS_DEVICE(&s->nvic);
@@ -768,6 +808,12 @@ static const Property armv7m_properties[] = {
     DEFINE_PROP_UINT32("mpu-s-regions", ARMv7MState, mpu_s_regions, UINT_MAX),
     DEFINE_PROP_UINT32("cpuid-revision", ARMv7MState, cpuid_revision, UINT_MAX),
     DEFINE_PROP_UINT32("systick-calib", ARMv7MState, systick_calib, UINT_MAX),
+    DEFINE_PROP_UINT32("dwt-comparators", ARMv7MState,
+                       coresight.dwt_comparators, 0),
+    DEFINE_PROP_UINT32("fpb-code-comparators", ARMv7MState,
+                       coresight.fpb_code_comparators, 0),
+    DEFINE_PROP_UINT32("fpb-literal-comparators", ARMv7MState,
+                       coresight.fpb_literal_comparators, 0),
 };
 
 static bool armv7m_sleep_needed(void *opaque)
@@ -869,6 +915,25 @@ static const VMStateDescription vmstate_armv7m_lockup = {
     }
 };
 
+static bool armv7m_coresight_needed(void *opaque)
+{
+    ARMv7MState *s = opaque;
+
+    return s->cpu->m_debug != NULL;
+}
+
+static const VMStateDescription vmstate_armv7m_coresight = {
+    .name = "armv7m/coresight",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = armv7m_coresight_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT(coresight, ARMv7MState, 1, vmstate_dgl_coresight,
+                       DglCoreSightState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static int armv7m_post_load(void *opaque, int version_id)
 {
     /* Clock VMState restores the period without notifying callbacks. */
@@ -889,6 +954,7 @@ static const VMStateDescription vmstate_armv7m = {
     .subsections = (const VMStateDescription * const []) {
         &vmstate_armv7m_sleep,
         &vmstate_armv7m_lockup,
+        &vmstate_armv7m_coresight,
         NULL
     }
 };

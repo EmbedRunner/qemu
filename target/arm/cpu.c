@@ -41,6 +41,7 @@
 #include "hw/core/boards.h"
 #include "hw/intc/arm_gicv5_stream.h"
 #ifdef CONFIG_TCG
+#include "hw/arm/dgl_coresight.h"
 #include "hw/intc/armv7m_nvic.h"
 #endif /* CONFIG_TCG */
 #endif /* !CONFIG_USER_ONLY */
@@ -352,6 +353,9 @@ static void arm_cpu_reset_hold(Object *obj, ResetType type)
     ARMCPU *cpu = ARM_CPU(cs);
     ARMCPUClass *acc = ARM_CPU_GET_CLASS(obj);
     CPUARMState *env = &cpu->env;
+#if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY)
+    uint32_t previous_dfsr = env->v7m.dfsr;
+#endif
 
     trace_arm_cpu_reset(arm_cpu_mp_affinity(cpu));
 
@@ -707,6 +711,11 @@ static void arm_cpu_reset_hold(Object *obj, ResetType type)
 #endif
 
     if (tcg_enabled()) {
+#if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY)
+        if (cpu->m_debug) {
+            dgl_coresight_reset(cpu->m_debug, previous_dfsr);
+        }
+#endif
         hw_breakpoint_update_all(cpu);
         hw_watchpoint_update_all(cpu);
 

@@ -10,6 +10,7 @@
 #ifndef HW_ARM_ARMV7M_H
 #define HW_ARM_ARMV7M_H
 
+#include "hw/arm/dgl_coresight.h"
 #include "hw/core/sysbus.h"
 #include "hw/intc/armv7m_nvic.h"
 #include "hw/misc/armv7m_ras.h"
@@ -44,6 +45,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(ARMv7MState, ARMV7M)
  * + Named GPIO input NMI: assert a pending NMI.
  * + Named GPIO input level-nmi: pend an NMI and keep re-pending it on
  *   exception return while the input is high.
+ * + Named GPIO input debug-power: retain powered debug resources across local
+ *   reset when high, or clear them on a falling edge. Defaults low.
  * + Property "cpu-type": CPU type to instantiate
  * + Property "num-irq": number of external IRQ lines
  * + Property "num-prio-bits": number of priority bits in the NVIC
@@ -73,6 +76,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(ARMv7MState, ARMV7M)
  *   Input "event" delivers an event without interrupting the CPU.
  *   The "wake-irq" inputs act as NVIC inputs that can additionally qualify
  *   wakeup and pulse the "wake-irq-qualified" output, as can "event".
+ * + Properties "dwt-comparators", "fpb-code-comparators" and
+ *   "fpb-literal-comparators": optional guest debug resources (default 0).
  * + Property "stop-on-no-cpu-clock": freeze execution while cpuclk is zero
  *   (default false). Nonzero clock rates do not set the instruction rate.
  * + Clock input "refclk" is the external reference clock for the systick timers
@@ -110,6 +115,10 @@ struct ARMv7MState {
 
     Clock *refclk;
     Clock *cpuclk;
+
+    DglCoreSightState coresight;
+    MemoryRegion dwtmem;
+    MemoryRegion fpbmem;
 
     /* Optional sleep-controller handoff. */
     qemu_irq deep_wfi;

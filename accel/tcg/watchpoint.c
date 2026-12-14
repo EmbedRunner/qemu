@@ -115,6 +115,8 @@ void cpu_check_watchpoint(CPUState *cpu, vaddr addr, vaddr len,
 
             wp->flags |= hit_flags << BP_HIT_SHIFT;
             wp->hitaddr = MAX(addr, wp->vaddr);
+            wp->access_addr = addr;
+            wp->access_len = len;
             wp->hitattrs = attrs;
 
             if (wp->flags & BP_CPU
