@@ -194,5 +194,6 @@ int armv7m_nvic_raw_execution_priority(NVICState *s);
  */
 bool armv7m_nvic_neg_prio_requested(NVICState *s, bool secure);
 bool armv7m_nvic_can_take_pending_exception(NVICState *s);
+bool armv7m_nvic_can_take_pending_nmi(NVICState *s);
 
 #endif

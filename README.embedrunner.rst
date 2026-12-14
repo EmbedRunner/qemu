@@ -91,3 +91,6 @@ Cortex-M qualification and controlled memory (D-130 tracking rule):
   CPU clock rate. Virtual timers remain live and the CPU resumes its
   previous context when the clock returns. The separate level-nmi input
   re-pends on exception return while high.
+* DGL-195.1.31.1.4, Armv7-M lockup and reset recovery.
+  Allow NMI to preempt priority -1 lockup and retain both lockup states
+  across snapshots. Priority -2 lockup waits for reset.

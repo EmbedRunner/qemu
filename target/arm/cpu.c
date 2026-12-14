@@ -154,12 +154,15 @@ static bool arm_cpu_has_work(CPUState *cs)
         return false;
     }
 
-    /*
-     * EmbedRunner (DGL-160.7, D-130): an M-profile CPU in Lockup leaves it
-     * only by reset (arm_cpu_reset_hold() sets the halt reason back).
-     */
-    if (cpu->env.halt_reason == HALT_LOCKUP) {
+    if (arm_v7m_is_locked_up(&cpu->env)) {
+#ifdef CONFIG_TCG
+        return cpu->env.halt_reason == HALT_LOCKUP_NMI &&
+               !qatomic_read(&cs->clock_stopped) &&
+               cpu_test_interrupt(cs, CPU_INTERRUPT_HARD) &&
+               armv7m_nvic_can_take_pending_nmi(cpu->env.nvic);
+#else
         return false;
+#endif
     }
 
     if (cpu->m_sleep_held && qatomic_read(cpu->m_sleep_held)) {

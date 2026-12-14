@@ -235,8 +235,9 @@ typedef enum {
     HALT_PSCI,
     HALT_WFI,
     HALT_WFE,
-    /* M-profile Lockup: halted until reset (EmbedRunner DGL-160.7, D-130) */
-    HALT_LOCKUP
+    /* M-profile Lockup, possibly preemptible by NMI at priority -1. */
+    HALT_LOCKUP,
+    HALT_LOCKUP_NMI
 } ARMHaltReason;
 
 typedef struct CPUArchState {
@@ -827,6 +828,12 @@ typedef struct CPUArchState {
     bool tagged_addr_enable;
 #endif /* CONFIG_USER_ONLY */
 } CPUARMState;
+
+static inline bool arm_v7m_is_locked_up(const CPUARMState *env)
+{
+    return env->halt_reason == HALT_LOCKUP ||
+           env->halt_reason == HALT_LOCKUP_NMI;
+}
 
 static inline void set_feature(CPUARMState *env, int feature)
 {

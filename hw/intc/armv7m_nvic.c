@@ -446,25 +446,30 @@ bool armv7m_nvic_can_take_pending_exception(NVICState *s)
     return nvic_exec_prio(s) > nvic_pending_prio(s);
 }
 
+bool armv7m_nvic_can_take_pending_nmi(NVICState *s)
+{
+    return s->vectpending == ARMV7M_EXCP_NMI &&
+           armv7m_nvic_can_take_pending_exception(s);
+}
+
 int armv7m_nvic_raw_execution_priority(NVICState *s)
 {
     return s->exception_prio;
 }
 
 /*
- * EmbedRunner (DGL-160.7, D-130): enter Lockup. Upstream ends the whole
- * process with cpu_abort(); on hardware only the locked-up core stops while
- * the other cores and the system keep running. The CPU is halted with
- * HALT_LOCKUP, which arm_cpu_has_work() never leaves: only a reset does.
- * Nothing is pended; the exception entry in m_helper.c sees HALT_LOCKUP
- * and stops. The caller logs the cause as a guest error, once: the halted
- * CPU cannot lock up again until it is reset.
+ * Enter Lockup without pending a lower-priority fault. In Armv7-M, a
+ * pending NMI may preempt priority -1 Lockup. Priority -2 Lockup must
+ * wait for reset. Keep the existing reset-only model on other profiles.
  */
-static void nvic_lockup(NVICState *s)
+static void nvic_lockup(NVICState *s, int priority)
 {
     CPUState *cs = CPU(s->cpu);
+    CPUARMState *env = &s->cpu->env;
 
-    s->cpu->env.halt_reason = HALT_LOCKUP;
+    env->halt_reason = priority == -1 && arm_feature(env, ARM_FEATURE_V7) &&
+                       !arm_feature(env, ARM_FEATURE_V8) ?
+                       HALT_LOCKUP_NMI : HALT_LOCKUP;
     cpu_interrupt(cs, CPU_INTERRUPT_HALT);
 }
 
@@ -626,10 +631,13 @@ static void do_armv7m_nvic_set_pending(void *opaque, int irq, bool secure,
              */
             qemu_log_mask(LOG_GUEST_ERROR,
                           "Lockup: CPU %d can't take terminal derived "
-                          "exception (original exception priority %d); "
-                          "halted until reset\n",
+                          "exception (original exception priority %d)\n",
                           CPU(s->cpu)->cpu_index, s->vectpending_prio);
-            nvic_lockup(s);
+            nvic_lockup(s, MIN(s->vectpending_prio, nvic_exec_prio(s)));
+            if (s->cpu->env.halt_reason == HALT_LOCKUP_NMI) {
+                /* A failed HardFault vector fetch locks up at this address. */
+                s->cpu->env.regs[15] = 0xfffffffe;
+            }
             return;
         }
         /* We now continue with the same code as for a normal pending
@@ -695,9 +703,9 @@ static void do_armv7m_nvic_set_pending(void *opaque, int irq, bool secure,
                  */
                 qemu_log_mask(LOG_GUEST_ERROR,
                               "Lockup: CPU %d can't escalate %d to HardFault "
-                              "(current priority %d); halted until reset\n",
+                              "(current priority %d)\n",
                               CPU(s->cpu)->cpu_index, irq, running);
-                nvic_lockup(s);
+                nvic_lockup(s, running);
                 return;
             }
 

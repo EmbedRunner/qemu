@@ -33,6 +33,14 @@ static bool arm_v7m_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
      */
     if (interrupt_request & CPU_INTERRUPT_HARD
         && (armv7m_nvic_can_take_pending_exception(env->nvic))) {
+        if (arm_v7m_is_locked_up(env)) {
+            if (env->halt_reason != HALT_LOCKUP_NMI ||
+                !armv7m_nvic_can_take_pending_nmi(env->nvic)) {
+                return false;
+            }
+            /* Exception entry stacks the lockup fetch address as usual. */
+            env->halt_reason = NOT_HALTED;
+        }
         cs->exception_index = EXCP_IRQ;
         cs->cc->tcg_ops->do_interrupt(cs);
         ret = true;

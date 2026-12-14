@@ -820,6 +820,54 @@ static const VMStateDescription vmstate_armv7m_sleep = {
     }
 };
 
+static bool armv7m_lockup_supported(CPUARMState *env)
+{
+    return arm_feature(env, ARM_FEATURE_V7) && !arm_feature(env, ARM_FEATURE_V8);
+}
+
+static bool armv7m_lockup_needed(void *opaque)
+{
+    ARMv7MState *s = opaque;
+    CPUARMState *env = &s->cpu->env;
+
+    return armv7m_lockup_supported(env) && arm_v7m_is_locked_up(env);
+}
+
+static int armv7m_lockup_pre_save(void *opaque)
+{
+    ARMv7MState *s = opaque;
+
+    s->lockup_halt_reason = s->cpu->env.halt_reason;
+    return 0;
+}
+
+static int armv7m_lockup_post_load(void *opaque, int version_id)
+{
+    ARMv7MState *s = opaque;
+    CPUARMState *env = &s->cpu->env;
+
+    if (!armv7m_lockup_supported(env) ||
+        (s->lockup_halt_reason != HALT_LOCKUP &&
+         s->lockup_halt_reason != HALT_LOCKUP_NMI)) {
+        return -EINVAL;
+    }
+    env->halt_reason = s->lockup_halt_reason;
+    return 0;
+}
+
+static const VMStateDescription vmstate_armv7m_lockup = {
+    .name = "armv7m/lockup",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = armv7m_lockup_needed,
+    .pre_save = armv7m_lockup_pre_save,
+    .post_load = armv7m_lockup_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(lockup_halt_reason, ARMv7MState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static int armv7m_post_load(void *opaque, int version_id)
 {
     /* Clock VMState restores the period without notifying callbacks. */
@@ -839,6 +887,7 @@ static const VMStateDescription vmstate_armv7m = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_armv7m_sleep,
+        &vmstate_armv7m_lockup,
         NULL
     }
 };

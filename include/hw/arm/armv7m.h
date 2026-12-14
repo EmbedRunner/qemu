@@ -118,6 +118,7 @@ struct ARMv7MState {
     QEMUTimer *wake_timer;
     uint8_t sleep_wait;
     uint8_t sleep_halt_reason;
+    uint8_t lockup_halt_reason;
     bool sleep_held;
     bool sleep_released;
     bool wake_reported;

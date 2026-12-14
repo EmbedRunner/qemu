@@ -847,7 +847,7 @@ static void v7m_exception_taken(ARMCPU *cpu, uint32_t lr, bool dotailchain,
     int exc;
     bool push_failed = false;
 
-    if (env->halt_reason == HALT_LOCKUP) {
+    if (arm_v7m_is_locked_up(env)) {
         /* EmbedRunner (DGL-160.7): the NVIC locked this CPU up; take nothing. */
         return;
     }
@@ -2425,7 +2425,7 @@ void arm_v7m_cpu_do_interrupt(CPUState *cs)
         return; /* Never happens.  Keep compiler happy.  */
     }
 
-    if (env->halt_reason == HALT_LOCKUP) {
+    if (arm_v7m_is_locked_up(env)) {
         /* EmbedRunner (DGL-160.7): pending it locked the CPU up; no stacking. */
         return;
     }
