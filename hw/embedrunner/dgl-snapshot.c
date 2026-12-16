@@ -38,7 +38,7 @@
 #include "dgl-node.h"
 
 /* Format of the "bridge" field; bump on any change. */
-#define DGL_SNAPSHOT_VERSION 5
+#define DGL_SNAPSHOT_VERSION 6
 
 /* Longest output key accepted on load ("path#gpio#line"). */
 #define DGL_SNAPSHOT_MAX_KEY 4096
@@ -151,7 +151,8 @@ static bool dgl_state_save(QEMUFile *f, void *pv, size_t size, const VMStateFiel
     GList *keys = g_list_sort_with_data(g_hash_table_get_keys(s->outputs),
                                         dgl_cmp_str, NULL);
 
-    qemu_put_be32(f, DGL_SNAPSHOT_VERSION);
+    /* Keep the pre-overlay stream unchanged for ordinary machines. */
+    qemu_put_be32(f, s->ram_overlays ? DGL_SNAPSHOT_VERSION : 5);
     qemu_put_byte(f, s->granted);
     qemu_put_byte(f, s->grant_pending);
     qemu_put_byte(f, s->run_held);
@@ -181,6 +182,14 @@ static bool dgl_state_save(QEMUFile *f, void *pv, size_t size, const VMStateFiel
         qemu_put_byte(f, s->zero_alias != NULL);
         qemu_put_be64(f, s->read_blocked_memory ? s->read_blocked_memory->base :
                       UINT64_MAX);
+    }
+    if (s->ram_overlays) {
+        qemu_put_be32(f, s->ram_overlays->len);
+        for (unsigned i = 0; i < s->ram_overlays->len; i++) {
+            MemoryRegion *mr = g_ptr_array_index(s->ram_overlays, i);
+
+            qemu_put_byte(f, mr->enabled);
+        }
     }
     return true;
 }
@@ -267,6 +276,21 @@ static bool dgl_state_load(QEMUFile *f, void *pv, size_t size, const VMStateFiel
         if (!dgl_set_boot_map(s, boot_base, alias_zero, deny_base, errp)) {
             return false;
         }
+    }
+    unsigned overlays = version >= 6 ? qemu_get_be32(f) : 0;
+    if (overlays != (s->ram_overlays ? s->ram_overlays->len : 0)) {
+        error_setg(errp, "dgl-node: incompatible RAM overlay count");
+        return false;
+    }
+    for (unsigned i = 0; i < overlays; i++) {
+        unsigned enabled = qemu_get_byte(f);
+
+        if (enabled > 1) {
+            error_setg(errp, "dgl-node: invalid RAM enable level");
+            return false;
+        }
+        memory_region_set_enabled(g_ptr_array_index(s->ram_overlays, i),
+                                  enabled);
     }
     if (qemu_file_get_error(f)) {
         error_setg(errp, "dgl-node: cannot read the bridge state");

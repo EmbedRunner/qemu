@@ -58,6 +58,7 @@ struct DglNodeMachineState {
     MemoryRegion private_arena;   /* only without a large enough machine->ram */
     GHashTable *devices;          /* instance path -> DeviceState * */
     GHashTable *memories;         /* memory path -> DglMemory * */
+    GPtrArray *ram_overlays;     /* gated RAM views in description order */
     bool has_system_rom;         /* cold reset requires a native boot map */
     DglMemory *boot_memory;      /* NULL until the core selects a boot map */
     DglMemory *read_blocked_memory;
