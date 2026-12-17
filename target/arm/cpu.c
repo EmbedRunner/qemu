@@ -374,6 +374,9 @@ static void arm_cpu_reset_hold(Object *obj, ResetType type)
     }
 
     memset(env, 0, offsetof(CPUARMState, end_reset_fields));
+#ifndef CONFIG_USER_ONLY
+    arm_m_sleep_notify(cpu, true);
+#endif
 
     g_hash_table_foreach(cpu->cp_regs, cp_reg_reset, cpu);
     g_hash_table_foreach(cpu->cp_regs, cp_reg_check_reset, cpu);
@@ -934,7 +937,8 @@ bool arm_cpu_exec_halt(CPUState *cs)
             qatomic_set(cpu->m_sleep_released, false);
         }
         /* clear the halt reason */
-        cpu->env.halt_reason = NOT_HALTED;
+        qatomic_set(&cpu->env.halt_reason, NOT_HALTED);
+        arm_m_sleep_notify(cpu, false);
     }
     return leave_halt;
 }

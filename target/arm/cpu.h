@@ -1071,6 +1071,9 @@ struct ArchCPU {
     bool *m_sleep_held;
     bool *m_sleep_released;
 
+    /* Set only while a board requests architectural sleep reports. */
+    void (*m_sleep_notify)(void *opaque, bool defer);
+
     /* [QEMU_]KVM_ARM_TARGET_* constant for this CPU, or
      * QEMU_KVM_ARM_TARGET_NONE if the kernel doesn't support this CPU type.
      */
@@ -1272,6 +1275,15 @@ uint64_t arm_build_mp_affinity(int idx, uint8_t clustersz);
 
 #ifndef CONFIG_USER_ONLY
 extern const VMStateDescription vmstate_arm_cpu;
+
+static inline void arm_m_sleep_notify(ARMCPU *cpu, bool defer)
+{
+    void (*notify)(void *, bool) = qatomic_read(&cpu->m_sleep_notify);
+
+    if (notify) {
+        notify(cpu->m_sleep_opaque, defer);
+    }
+}
 
 void arm_cpu_do_interrupt(CPUState *cpu);
 void arm_v7m_cpu_do_interrupt(CPUState *cpu);

@@ -1941,12 +1941,15 @@ static void do_v7m_exception_exit(ARMCPU *cpu, bool first_bx)
          */
         env->halt_reason = HALT_ERRATUM_463764;
         cpu_interrupt(cs, CPU_INTERRUPT_HALT);
-    } else if (cpu->m_sleep_prepare && !return_to_handler &&
-        (env->v7m.scr[M_REG_NS] & R_V7M_SCR_SLEEPONEXIT_MASK) &&
-        !cpu_has_work(cs) && cpu->m_sleep_prepare(cpu->m_sleep_opaque, false)) {
+    } else if (!return_to_handler &&
+               (env->v7m.scr[env->v7m.secure] & R_V7M_SCR_SLEEPONEXIT_MASK) &&
+               !cpu_has_work(cs) &&
+               (!cpu->m_sleep_prepare ||
+                cpu->m_sleep_prepare(cpu->m_sleep_opaque, false))) {
         /* Halt before executing the first instruction back in Thread mode. */
-        env->halt_reason = HALT_WFI;
+        qatomic_set(&env->halt_reason, HALT_WFI);
         cpu_interrupt(cs, CPU_INTERRUPT_HALT);
+        arm_m_sleep_notify(cpu, false);
     }
 }
 

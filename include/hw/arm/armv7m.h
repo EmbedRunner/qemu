@@ -47,6 +47,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(ARMv7MState, ARMV7M)
  *   exception return while the input is high.
  * + Named GPIO input debug-power: retain powered debug resources across local
  *   reset when high, or clear them on a falling edge. Defaults low.
+ * + Named GPIO input sleep-report-enable: enable the sleeping output.
+ *   Defaults low and retains its input level across CPU resets.
+ * + Named GPIO output sleeping: high while reporting is enabled and a guest
+ *   WFI, WFE or SLEEPONEXIT wait is active.
  * + Property "cpu-type": CPU type to instantiate
  * + Property "num-irq": number of external IRQ lines
  * + Property "num-prio-bits": number of priority bits in the NVIC
@@ -125,6 +129,13 @@ struct ARMv7MState {
     DglCoreSightState coresight;
     MemoryRegion dwtmem;
     MemoryRegion fpbmem;
+
+    /* Demand-driven indication of architectural sleep. */
+    qemu_irq sleeping;
+    QEMUTimer *sleep_report_timer;
+    uint8_t sleep_report_halt_reason;
+    bool sleep_report_enabled;
+    bool sleep_report_level;
 
     /* Optional sleep-controller handoff. */
     qemu_irq deep_wfi;

@@ -412,9 +412,10 @@ void HELPER(wfi)(CPUARMState *env, uint32_t insn_len)
         return;
     }
 
-    env->halt_reason = HALT_WFI;
+    qatomic_set(&env->halt_reason, HALT_WFI);
     cs->exception_index = EXCP_HLT;
     cs->halted = 1;
+    arm_m_sleep_notify(cpu, false);
     cpu_loop_exit(cs);
 #endif
 }
@@ -656,9 +657,10 @@ void HELPER(wfe)(CPUARMState *env, uint32_t insn_len)
         return;
     }
 
-    env->halt_reason = HALT_WFE;
+    qatomic_set(&env->halt_reason, HALT_WFE);
     cs->exception_index = EXCP_HLT;
     cs->halted = 1;
+    arm_m_sleep_notify(cpu, false);
     cpu_loop_exit(cs);
 #endif
 }
