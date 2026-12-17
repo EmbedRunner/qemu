@@ -18,7 +18,7 @@
  *     SignalOut (which the original run would not have sent either);
  *   - bytes received over UART crossings that the device has not taken yet;
  *   - the root period of each Cortex-M CPU clock;
- *   - managed memory read stalls and the vCPUs waiting for each region;
+ *   - controlled-memory read watches, stalled vCPUs and completed store beats;
  *   - the selected boot map, its zero alias and read denial.
  *
  * Timers the core armed (ScheduleTimer) are not saved here: the core keeps
@@ -38,7 +38,7 @@
 #include "dgl-node.h"
 
 /* Format of the "bridge" field; bump on any change. */
-#define DGL_SNAPSHOT_VERSION 7
+#define DGL_SNAPSHOT_VERSION 8
 
 /* Longest output key accepted on load ("path#gpio#line"). */
 #define DGL_SNAPSHOT_MAX_KEY 4096
@@ -209,6 +209,115 @@ static bool dgl_load_busy_memories(DglNodeMachineState *s, QEMUFile *f,
     return true;
 }
 
+static uint32_t dgl_store_replay_count(void)
+{
+    CPUState *cpu;
+    uint32_t count = 0;
+
+    CPU_FOREACH(cpu) {
+        count += cpu->rom_store_count != 0;
+    }
+    return count;
+}
+
+static const DglMemory *dgl_store_beat_owner(DglNodeMachineState *s,
+                                            const ROMStoreBeat *beat)
+{
+    GHashTableIter it;
+    gpointer value;
+
+    g_hash_table_iter_init(&it, s->memories);
+    while (g_hash_table_iter_next(&it, NULL, &value)) {
+        const DglMemory *mem = value;
+        if (mem->writes && &mem->writes->mr == beat->mr) {
+            return mem;
+        }
+    }
+    return NULL;
+}
+
+static bool dgl_save_store_replays(DglNodeMachineState *s, QEMUFile *f,
+                                  uint32_t count, Error **errp)
+{
+    CPUState *cpu;
+
+    qemu_put_be32(f, count);
+    CPU_FOREACH(cpu) {
+        if (!cpu->rom_store_count) {
+            continue;
+        }
+        if (cpu->rom_store_cursor) {
+            error_setg(errp, "dgl-node: CPU still running a controlled store");
+            return false;
+        }
+        qemu_put_be32(f, cpu->cpu_index);
+        qemu_put_be32(f, cpu->rom_store_count);
+        qemu_put_be64(f, cpu->rom_store_pc);
+        for (unsigned i = 0; i < cpu->rom_store_count; i++) {
+            const ROMStoreBeat *beat = &cpu->rom_stores[i];
+            const DglMemory *mem = dgl_store_beat_owner(s, beat);
+
+            if (!mem) {
+                error_setg(errp, "dgl-node: controlled store has unknown memory");
+                return false;
+            }
+            qemu_put_be64(f, mem->base);
+            qemu_put_be64(f, beat->offset - mem->writes->offset);
+            qemu_put_be64(f, beat->value);
+            qemu_put_byte(f, beat->size);
+        }
+    }
+    return true;
+}
+
+static bool dgl_load_store_replays(DglNodeMachineState *s, QEMUFile *f,
+                                  uint32_t count, Error **errp)
+{
+    CPUState *cpu;
+
+    CPU_FOREACH(cpu) {
+        cpu->rom_store_count = 0;
+        cpu->rom_store_cursor = 0;
+    }
+    if (count > DGL_MAX_CPUS) {
+        error_setg(errp, "dgl-node: snapshot lists too many controlled store replays");
+        return false;
+    }
+    for (uint32_t j = 0; j < count; j++) {
+        uint32_t cpu_idx = qemu_get_be32(f);
+        uint32_t beats = qemu_get_be32(f);
+        vaddr pc = qemu_get_be64(f);
+
+        cpu = cpu_idx < DGL_MAX_CPUS ? qemu_get_cpu(cpu_idx) : NULL;
+        if (!cpu || cpu->rom_store_count || !beats || beats > ROM_STORE_REPLAY_MAX) {
+            error_setg(errp, "dgl-node: invalid controlled store replay");
+            return false;
+        }
+        for (uint32_t i = 0; i < beats; i++) {
+            uint64_t base = qemu_get_be64(f);
+            uint64_t offset = qemu_get_be64(f);
+            uint64_t value = qemu_get_be64(f);
+            uint8_t size = qemu_get_byte(f);
+            DglMemory *mem = dgl_managed_memory_at(s, base);
+
+            if (!mem || (size != 1 && size != 2 && size != 4 && size != 8) ||
+                offset >= mem->size || size > mem->size - offset) {
+                error_setg(errp, "dgl-node: invalid controlled store beat");
+                return false;
+            }
+            cpu->rom_stores[i] = (ROMStoreBeat) {
+                .mr = &mem->writes->mr,
+                .offset = mem->writes->offset + offset,
+                .value = value,
+                .size = size,
+            };
+        }
+        cpu->rom_store_pc = pc;
+        cpu->rom_store_count = beats;
+    }
+    return true;
+}
+
 static bool dgl_state_save(QEMUFile *f, void *pv, size_t size, const VMStateField *field,
                            JSONWriter *vmdesc, Error **errp)
 {
@@ -219,7 +328,8 @@ static bool dgl_state_save(QEMUFile *f, void *pv, size_t size, const VMStateFiel
 
     uint32_t watches = dgl_watch_count(s);
     uint32_t overlays = s->ram_overlays ? s->ram_overlays->len : 0;
-    uint32_t version = watches ? 7 : s->ram_overlays ? 6 : 5;
+    uint32_t replays = dgl_store_replay_count();
+    uint32_t version = replays ? 8 : watches ? 7 : s->ram_overlays ? 6 : 5;
 
     qemu_put_be32(f, version);
     qemu_put_byte(f, s->granted);
@@ -263,7 +373,7 @@ static bool dgl_state_save(QEMUFile *f, void *pv, size_t size, const VMStateFiel
     if (version >= 7) {
         dgl_save_watches(s, f, watches);
     }
-    return true;
+    return version < 8 || dgl_save_store_replays(s, f, replays, errp);
 }
 
 static bool dgl_state_load(QEMUFile *f, void *pv, size_t size, const VMStateField *field,
@@ -365,6 +475,9 @@ static bool dgl_state_load(QEMUFile *f, void *pv, size_t size, const VMStateFiel
                                   enabled);
     }
     if (!dgl_load_watches(s, f, version >= 7 ? qemu_get_be32(f) : 0, errp)) {
+        return false;
+    }
+    if (!dgl_load_store_replays(s, f, version >= 8 ? qemu_get_be32(f) : 0, errp)) {
         return false;
     }
     if (qemu_file_get_error(f)) {

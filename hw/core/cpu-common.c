@@ -112,6 +112,8 @@ static void cpu_common_reset_hold(Object *obj, ResetType type)
     cpu->interrupt_request = 0;
     cpu->halted = cpu->start_powered_off;
     qatomic_set(&cpu->memory_stall, NULL);
+    cpu->rom_store_count = 0;
+    cpu->rom_store_cursor = 0;
     cpu->mem_io_pc = 0;
     cpu->icount_extra = 0;
     qatomic_set(&cpu->neg.icount_decr.u32, 0);

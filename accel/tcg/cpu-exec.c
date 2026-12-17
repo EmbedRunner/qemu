@@ -452,6 +452,12 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit)
      */
     last_tb = tcg_splitwx_to_rw((void *)(ret & ~TB_EXIT_MASK));
     *tb_exit = ret & TB_EXIT_MASK;
+#ifndef CONFIG_USER_ONLY
+    if (unlikely(cpu->rom_store_cursor)) {
+        cpu->rom_store_count = 0;
+        cpu->rom_store_cursor = 0;
+    }
+#endif
 
     trace_exec_tb_exit(last_tb, *tb_exit);
 
@@ -541,6 +547,10 @@ static void cpu_exec_longjmp_cleanup(CPUState *cpu)
     if (tcg_ctx->gen_tb) {
         tb_unlock_pages(tcg_ctx->gen_tb);
         tcg_ctx->gen_tb = NULL;
+    }
+    if (cpu->exception_index != EXCP_HALTED || !qatomic_read(&cpu->memory_stall)) {
+        cpu->rom_store_count = 0;
+        cpu->rom_store_cursor = 0;
     }
 #endif
     if (bql_locked()) {
@@ -798,6 +808,25 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
         return true;
     }
 
+#ifndef CONFIG_USER_ONLY
+    /*
+     * Replay the remaining beats as one guest instruction before taking a
+     * guest interrupt. Host exit requests and virtual-time limits still apply.
+     */
+    if (unlikely(cpu->rom_store_count)) {
+        vaddr pc = cpu->cc->tcg_ops->get_tb_cpu_state(cpu).pc;
+
+        if (pc == cpu->rom_store_pc) {
+            if (qatomic_load_acquire(&cpu->exit_request) || icount_exit_request(cpu)) {
+                cpu->exception_index = EXCP_INTERRUPT;
+                return true;
+            }
+            return false;
+        }
+        cpu->rom_store_count = 0;
+    }
+#endif
+
     /*
      * If we have requested custom cflags with CF_NOIRQ we should
      * skip checking here. Any pending interrupts will get picked up
@@ -981,6 +1010,13 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
             } else {
                 cpu->cflags_next_tb = -1;
             }
+
+#ifndef CONFIG_USER_ONLY
+            if (unlikely(cpu->rom_store_count)) {
+                s.cflags = (s.cflags & ~CF_COUNT_MASK) | 1 | CF_NOIRQ |
+                           CF_NO_GOTO_TB | CF_NO_GOTO_PTR;
+            }
+#endif
 
             if (check_for_breakpoints(cpu, s.pc, &s.cflags)) {
                 break;

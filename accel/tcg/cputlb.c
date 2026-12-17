@@ -1942,9 +1942,16 @@ static G_NORETURN void stall_rom_device(CPUState *cpu, MemoryRegion *mr,
      * The CPU becomes idle so the virtual timer can run. Translation uses
      * ra == 0 and has not advanced the guest PC.
      */
+    if (ra) {
+        cpu_restore_state(cpu, ra);
+    }
+    cpu->rom_store_cursor = 0;
+    if (cpu->rom_store_count) {
+        cpu->rom_store_pc = cpu->cc->tcg_ops->get_tb_cpu_state(cpu).pc;
+    }
     qatomic_set(&cpu->memory_stall, mr);
     cpu->exception_index = EXCP_HALTED;
-    cpu_loop_exit_restore(cpu, ra);
+    cpu_loop_exit(cpu);
 }
 
 static uint64_t int_ld_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
@@ -2477,6 +2484,61 @@ static Int128 do_ld16_mmu(CPUState *cpu, vaddr addr,
  * The bytes to store are extracted in little-endian order from @val_le;
  * return the bytes of @val_le beyond @p->size that have not been stored.
  */
+/*
+ * A compound instruction can have published some stores before a later beat
+ * requests a retry. Preserve that prefix across the stall and replay the
+ * rest of the instruction without publishing those same stores again.
+ */
+static MemTxResult store_rom_device(CPUState *cpu, MemoryRegion *mr, hwaddr offset,
+                                     uint64_t value, MemOp mop, MemTxAttrs attrs,
+                                     uintptr_t ra)
+{
+    unsigned size = memop_size(mop);
+    uint64_t data = extract64(value, 0, size * 8);
+    unsigned cursor = cpu->rom_store_cursor;
+    ROMStoreBeat *beat = &cpu->rom_stores[cursor];
+
+    if (cursor < cpu->rom_store_count) {
+        if (beat->mr != mr || beat->offset != offset ||
+            beat->size != size || beat->value != data) {
+            error_report("TCG: controlled memory store changed during replay");
+            return MEMTX_ERROR;
+        }
+    } else {
+        if (cursor == ROM_STORE_REPLAY_MAX) {
+            error_report("TCG: too many beats in a controlled memory store");
+            return MEMTX_ERROR;
+        }
+
+        MemTxResult result = memory_region_dispatch_write(mr, offset, data,
+                                                          mop, attrs);
+        if (result == MEMTX_RETRY && mr->rom_device_read_stalled) {
+            stall_rom_device(cpu, mr, ra);
+        }
+        if (result != MEMTX_OK) {
+            return result;
+        }
+
+        *beat = (ROMStoreBeat) {
+            .mr = mr,
+            .offset = offset,
+            .value = data,
+            .size = size,
+        };
+        cpu->rom_store_count++;
+    }
+
+    if (!cursor) {
+        /*
+         * MMIO runs in the last instruction of the TB. Prevent direct
+         * chaining past that instruction so cpu_tb_exec retires the prefix.
+         */
+        cpu_exit(cpu);
+    }
+    cpu->rom_store_cursor++;
+    return MEMTX_OK;
+}
+
 static uint64_t int_st_mmio_leN(CPUState *cpu, CPUTLBEntryFull *full,
                                 uint64_t val_le, vaddr addr, int size,
                                 int mmu_idx, uintptr_t ra,
@@ -2495,10 +2557,11 @@ static uint64_t int_st_mmio_leN(CPUState *cpu, CPUTLBEntryFull *full,
         this_size = 1 << this_mop;
         this_mop |= MO_LE;
 
-        r = memory_region_dispatch_write(mr, mr_offset, val_le,
-                                         this_mop, attrs);
-        if (unlikely(r == MEMTX_RETRY && mr->rom_device_read_stalled)) {
-            stall_rom_device(cpu, mr, ra);
+        if (unlikely(attrs.cpu_can_retry)) {
+            r = store_rom_device(cpu, mr, mr_offset, val_le, this_mop, attrs, ra);
+        } else {
+            r = memory_region_dispatch_write(mr, mr_offset, val_le,
+                                             this_mop, attrs);
         }
         dgl_trace_cpu_mmio(full->phys_addr | (addr & ~TARGET_PAGE_MASK),
                            addr, cpu->cpu_index, val_le, this_mop, true, r);

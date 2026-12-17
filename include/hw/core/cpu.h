@@ -476,6 +476,15 @@ struct qemu_work_item;
  * some common TCG CPU variables which are accessed with a negative offset
  * from cpu_env.
  */
+/* ARM block transfers have at most 16 words. Keep room for split beats. */
+#define ROM_STORE_REPLAY_MAX 64
+typedef struct ROMStoreBeat {
+    MemoryRegion *mr;
+    hwaddr offset;
+    uint64_t value;
+    uint8_t size;
+} ROMStoreBeat;
+
 struct CPUState {
     /*< private >*/
     DeviceState parent_obj;
@@ -559,8 +568,13 @@ struct CPUState {
     int cluster_index;
     uint32_t tcg_cflags;
     uint32_t halted;
-    /* A device has stalled a load or instruction fetch. Access atomically. */
+    /* A device has stalled a memory access. Access atomically. */
     MemoryRegion *memory_stall;
+    /* Completed controlled stores of the current TCG instruction. */
+    ROMStoreBeat rom_stores[ROM_STORE_REPLAY_MAX];
+    vaddr rom_store_pc;
+    uint8_t rom_store_count;
+    uint8_t rom_store_cursor;
     /* The modeled hardware CPU clock is stopped. Access atomically. */
     bool clock_stopped;
     int32_t exception_index;
