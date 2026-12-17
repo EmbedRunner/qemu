@@ -1148,9 +1148,12 @@ float64 HELPER(rintd_exact)(float64 x, float_status *fp_status)
 dh_ctype_f16 HELPER(rinth)(dh_ctype_f16 x, float_status *fp_status)
 {
     int old_flags = get_float_exception_flags(fp_status), new_flags;
+    FloatExceptionFlags notify_mask = fp_status->exception_notify_mask;
     float16 ret;
 
+    fp_status->exception_notify_mask &= ~float_flag_inexact;
     ret = float16_round_to_int(x, fp_status);
+    fp_status->exception_notify_mask = notify_mask;
 
     /* Suppress any inexact exceptions the conversion produced */
     if (!(old_flags & float_flag_inexact)) {
@@ -1164,9 +1167,12 @@ dh_ctype_f16 HELPER(rinth)(dh_ctype_f16 x, float_status *fp_status)
 float32 HELPER(rints)(float32 x, float_status *fp_status)
 {
     int old_flags = get_float_exception_flags(fp_status), new_flags;
+    FloatExceptionFlags notify_mask = fp_status->exception_notify_mask;
     float32 ret;
 
+    fp_status->exception_notify_mask &= ~float_flag_inexact;
     ret = float32_round_to_int(x, fp_status);
+    fp_status->exception_notify_mask = notify_mask;
 
     /* Suppress any inexact exceptions the conversion produced */
     if (!(old_flags & float_flag_inexact)) {
@@ -1180,9 +1186,12 @@ float32 HELPER(rints)(float32 x, float_status *fp_status)
 float64 HELPER(rintd)(float64 x, float_status *fp_status)
 {
     int old_flags = get_float_exception_flags(fp_status), new_flags;
+    FloatExceptionFlags notify_mask = fp_status->exception_notify_mask;
     float64 ret;
 
+    fp_status->exception_notify_mask &= ~float_flag_inexact;
     ret = float64_round_to_int(x, fp_status);
+    fp_status->exception_notify_mask = notify_mask;
 
     /* Suppress any inexact exceptions the conversion produced */
     if (!(old_flags & float_flag_inexact)) {

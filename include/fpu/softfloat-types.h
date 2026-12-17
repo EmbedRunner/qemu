@@ -450,6 +450,11 @@ typedef struct float_status {
      * create a default NaN.
      */
     unsigned default_nan_pattern : 8;
+
+    /* Optional notification of exceptions raised by an operation. */
+    FloatExceptionFlags exception_notify_mask;
+    void (*exception_notify)(void *opaque, FloatExceptionFlags flags);
+    void *exception_opaque;
 } float_status;
 
 #endif /* SOFTFLOAT_TYPES_H */

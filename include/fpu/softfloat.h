@@ -104,6 +104,12 @@ typedef enum {
 static inline void float_raise(FloatExceptionFlags flags, float_status *status)
 {
     status->float_exception_flags |= flags;
+    if (unlikely(flags && status->exception_notify)) {
+        flags &= status->exception_notify_mask;
+        if (flags) {
+            status->exception_notify(status->exception_opaque, flags);
+        }
+    }
 }
 
 /*----------------------------------------------------------------------------

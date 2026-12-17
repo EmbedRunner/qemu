@@ -67,6 +67,11 @@ static const uint8_t nvic_id[] = {
     0x00, 0xb0, 0x1b, 0x00, 0x0d, 0xe0, 0x05, 0xb1
 };
 
+static bool nvic_mpu_locked(NVICState *s, bool secure)
+{
+    return s->register_locks[secure ? NVIC_LOCK_S_MPU : NVIC_LOCK_NS_MPU];
+}
+
 static void signal_sysresetreq(NVICState *s)
 {
     if (qemu_irq_is_connected(s->sysresetreq)) {
@@ -1737,8 +1742,15 @@ static void nvic_writel(NVICState *s, uint32_t offset, uint32_t value,
         }
         break;
     case 0xd08: /* Vector Table Offset.  */
-        cpu->env.v7m.vecbase[attrs.secure] = value & 0xffffff80;
+    {
+        NVICRegisterLock lock = attrs.secure ? NVIC_LOCK_S_VTOR_AIRCR :
+                                               NVIC_LOCK_NS_VTOR;
+
+        if (!s->register_locks[lock]) {
+            cpu->env.v7m.vecbase[attrs.secure] = value & 0xffffff80;
+        }
         break;
+    }
     case 0xd0c: /* Application Interrupt/Reset Control (AIRCR) */
         if ((value >> R_V7M_AIRCR_VECTKEY_SHIFT) == 0x05fa) {
             if (value & R_V7M_AIRCR_SYSRESETREQ_MASK) {
@@ -1766,6 +1778,13 @@ static void nvic_writel(NVICState *s, uint32_t offset, uint32_t value,
             }
             /* AIRCR.IESB is RAZ/WI because we implement only minimal RAS */
             if (attrs.secure) {
+                /* LOCKSVTAIRCR protects PRIS and BFHFNMINS. */
+                if (s->register_locks[NVIC_LOCK_S_VTOR_AIRCR]) {
+                    uint32_t mask = R_V7M_AIRCR_PRIS_MASK |
+                                    R_V7M_AIRCR_BFHFNMINS_MASK;
+
+                    value = (value & ~mask) | (cpu->env.v7m.aircr & mask);
+                }
                 /* These bits are only writable by secure */
                 cpu->env.v7m.aircr = value &
                     (R_V7M_AIRCR_SYSRESETREQS_MASK |
@@ -1999,6 +2018,9 @@ static void nvic_writel(NVICState *s, uint32_t offset, uint32_t value,
     case 0xd90: /* MPU_TYPE */
         return; /* RO */
     case 0xd94: /* MPU_CTRL */
+        if (nvic_mpu_locked(s, attrs.secure)) {
+            return;
+        }
         if (!cpu->has_mpu) {
             return;
         }
@@ -2015,6 +2037,9 @@ static void nvic_writel(NVICState *s, uint32_t offset, uint32_t value,
         tlb_flush(CPU(cpu));
         break;
     case 0xd98: /* MPU_RNR */
+        if (nvic_mpu_locked(s, attrs.secure)) {
+            return;
+        }
         if (!cpu->has_mpu) {
             return;
         }
@@ -2032,6 +2057,10 @@ static void nvic_writel(NVICState *s, uint32_t offset, uint32_t value,
     case 0xdb4: /* MPU_RBAR_A3 */
     {
         int region;
+
+        if (nvic_mpu_locked(s, attrs.secure)) {
+            return;
+        }
 
         if (arm_feature(&cpu->env, ARM_FEATURE_V8)) {
             /* PMSAv8M handling of the aliases is different from v7M:
@@ -2083,6 +2112,10 @@ static void nvic_writel(NVICState *s, uint32_t offset, uint32_t value,
     case 0xdb8: /* MPU_RASR_A3 (v7M), MPU_RLAR_A3 (v8M) */
     {
         int region = cpu->env.pmsav7.rnr[attrs.secure];
+
+        if (nvic_mpu_locked(s, attrs.secure)) {
+            return;
+        }
 
         if (arm_feature(&cpu->env, ARM_FEATURE_V8)) {
             /* PMSAv8M handling of the aliases is different from v7M:
@@ -2140,7 +2173,7 @@ static void nvic_writel(NVICState *s, uint32_t offset, uint32_t value,
         if (!arm_feature(&cpu->env, ARM_FEATURE_V8)) {
             goto bad_offset;
         }
-        if (!attrs.secure) {
+        if (!attrs.secure || s->register_locks[NVIC_LOCK_SAU]) {
             return;
         }
         cpu->env.sau.ctrl = value & 3;
@@ -2154,7 +2187,7 @@ static void nvic_writel(NVICState *s, uint32_t offset, uint32_t value,
         if (!arm_feature(&cpu->env, ARM_FEATURE_V8)) {
             goto bad_offset;
         }
-        if (!attrs.secure) {
+        if (!attrs.secure || s->register_locks[NVIC_LOCK_SAU]) {
             return;
         }
         if (value >= cpu->sau_sregion) {
@@ -2172,7 +2205,7 @@ static void nvic_writel(NVICState *s, uint32_t offset, uint32_t value,
         if (!arm_feature(&cpu->env, ARM_FEATURE_V8)) {
             goto bad_offset;
         }
-        if (!attrs.secure) {
+        if (!attrs.secure || s->register_locks[NVIC_LOCK_SAU]) {
             return;
         }
         if (region >= cpu->sau_sregion) {
@@ -2189,7 +2222,7 @@ static void nvic_writel(NVICState *s, uint32_t offset, uint32_t value,
         if (!arm_feature(&cpu->env, ARM_FEATURE_V8)) {
             goto bad_offset;
         }
-        if (!attrs.secure) {
+        if (!attrs.secure || s->register_locks[NVIC_LOCK_SAU]) {
             return;
         }
         if (region >= cpu->sau_sregion) {
@@ -2748,10 +2781,42 @@ static const VMStateDescription vmstate_nvic_lockup_report = {
     }
 };
 
+static int nvic_pre_load(void *opaque)
+{
+    NVICState *s = opaque;
+
+    memset(s->register_locks, 0, sizeof(s->register_locks));
+    return 0;
+}
+
+static bool nvic_register_locks_needed(void *opaque)
+{
+    NVICState *s = opaque;
+
+    for (size_t i = 0; i < NVIC_LOCK_COUNT; i++) {
+        if (s->register_locks[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static const VMStateDescription vmstate_nvic_register_locks = {
+    .name = "armv7m_nvic/register-locks",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = nvic_register_locks_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL_ARRAY(register_locks, NVICState, NVIC_LOCK_COUNT),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_nvic = {
     .name = "armv7m_nvic",
     .version_id = 4,
     .minimum_version_id = 4,
+    .pre_load = nvic_pre_load,
     .post_load = &nvic_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_STRUCT_ARRAY(vectors, NVICState, NVIC_MAX_VECTORS, 1,
@@ -2762,6 +2827,7 @@ static const VMStateDescription vmstate_nvic = {
     .subsections = (const VMStateDescription * const []) {
         &vmstate_nvic_security,
         &vmstate_nvic_lockup_report,
+        &vmstate_nvic_register_locks,
         NULL
     }
 };

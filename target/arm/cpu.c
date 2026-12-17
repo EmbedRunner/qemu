@@ -22,6 +22,7 @@
 #include "qemu/qemu-print.h"
 #include "qemu/timer.h"
 #include "qemu/log.h"
+#include "qemu/main-loop.h"
 #include "exec/page-vary.h"
 #include "system/whpx.h"
 #include "target/arm/tcg/idau.h"
@@ -42,6 +43,7 @@
 #include "hw/intc/arm_gicv5_stream.h"
 #ifdef CONFIG_TCG
 #include "hw/arm/dgl_coresight.h"
+#include "hw/core/irq.h"
 #include "hw/intc/armv7m_nvic.h"
 #endif /* CONFIG_TCG */
 #endif /* !CONFIG_USER_ONLY */
@@ -365,6 +367,68 @@ static void arm_init_fp_status(float_status *s)
     set_float_e4m3_nan_is_snan(true, s);
     /* We want 0 for all other settings. */
 }
+
+#if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY)
+static void arm_m_fp_exception(void *opaque, FloatExceptionFlags flags)
+{
+    ARMCPU *cpu = opaque;
+    CPUState *cs = CPU(cpu);
+    const FloatExceptionFlags outputs[] = {
+        float_flag_invalid,
+        float_flag_divbyzero,
+        float_flag_overflow,
+        float_flag_underflow | float_flag_output_denormal_flushed,
+        float_flag_inexact,
+        float_flag_input_denormal_flushed,
+    };
+    bool need_bql = !bql_locked();
+    bool can_do_io = cs->neg.can_do_io;
+
+    if (need_bql) {
+        bql_lock();
+    }
+    /*
+     * A wired exception may synchronously enter a device model. As with other
+     * CPU-side asynchronous signals, icount accounts it at the current TB's
+     * boundary. Permit that clock read for the notification only.
+     */
+    cs->neg.can_do_io = true;
+    for (size_t i = 0; i < ARRAY_SIZE(outputs); i++) {
+        if (flags & outputs[i]) {
+            qemu_irq_pulse(cpu->m_fp_exceptions[i]);
+        }
+    }
+    cs->neg.can_do_io = can_do_io;
+    if (need_bql) {
+        bql_unlock();
+    }
+}
+
+static void arm_m_fp_init(ARMCPU *cpu)
+{
+    CPUARMState *env = &cpu->env;
+    const FloatExceptionFlags mask =
+        float_flag_invalid | float_flag_divbyzero | float_flag_overflow |
+        float_flag_underflow | float_flag_output_denormal_flushed |
+        float_flag_inexact | float_flag_input_denormal_flushed;
+    const int statuses[] = { FPST_A32, FPST_A32_F16 };
+
+    for (size_t i = 0; i < ARRAY_SIZE(cpu->m_fp_exceptions); i++) {
+        if (qemu_irq_is_connected(cpu->m_fp_exceptions[i])) {
+            for (size_t j = 0; j < ARRAY_SIZE(statuses); j++) {
+                float_status *s = &env->vfp.fp_status[statuses[j]];
+                s->exception_notify = arm_m_fp_exception;
+                s->exception_opaque = cpu;
+                s->exception_notify_mask = mask;
+            }
+            /* Arm's half-precision flush-to-zero does not raise IDC. */
+            env->vfp.fp_status[FPST_A32_F16].exception_notify_mask &=
+                ~float_flag_input_denormal_flushed;
+            break;
+        }
+    }
+}
+#endif
 
 static void arm_cpu_reset_hold(Object *obj, ResetType type)
 {
@@ -714,6 +778,12 @@ static void arm_cpu_reset_hold(Object *obj, ResetType type)
     for (int i = 0; i < FPST_COUNT; i++) {
         arm_init_fp_status(&env->vfp.fp_status[i]);
     }
+
+#if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY)
+    if (arm_feature(env, ARM_FEATURE_M)) {
+        arm_m_fp_init(cpu);
+    }
+#endif
 
     set_flush_to_zero(1, &env->vfp.fp_status[FPST_STD]);
     set_flush_inputs_to_zero(1, &env->vfp.fp_status[FPST_STD]);

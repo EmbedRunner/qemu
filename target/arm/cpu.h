@@ -1061,6 +1061,9 @@ struct ArchCPU {
     /* M-profile TXEV indication. The board controls physical pulse timing. */
     qemu_irq m_txev;
 
+    /* Optional M-profile floating-point exception outputs, in FPSCR order. */
+    qemu_irq m_fp_exceptions[6];
+
     /* Optional M-profile debug resources exposed to guest firmware. */
     DglCoreSightState *m_debug;
 

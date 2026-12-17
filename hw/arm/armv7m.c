@@ -552,6 +552,41 @@ static void armv7m_sleep_reset(DeviceState *dev)
     }
 }
 
+static void armv7m_register_lock(void *opaque, int n, int level)
+{
+    bool *locked = opaque;
+
+    *locked = level != 0;
+}
+
+static void armv7m_init_v8m_control(ARMv7MState *s)
+{
+    DeviceState *dev = DEVICE(s);
+    static const char * const locks[NVIC_LOCK_COUNT] = {
+        [NVIC_LOCK_S_VTOR_AIRCR] = "lock-secure-vtor-aircr",
+        [NVIC_LOCK_NS_VTOR] = "lock-nonsecure-vtor",
+        [NVIC_LOCK_S_MPU] = "lock-secure-mpu",
+        [NVIC_LOCK_NS_MPU] = "lock-nonsecure-mpu",
+        [NVIC_LOCK_SAU] = "lock-sau",
+    };
+    static const char * const exceptions[] = {
+        "fp-invalid", "fp-divbyzero", "fp-overflow", "fp-underflow",
+        "fp-inexact", "fp-input-denormal",
+    };
+
+    for (size_t i = 0; i < ARRAY_SIZE(locks); i++) {
+        qdev_init_gpio_in_named_with_opaque(dev, armv7m_register_lock,
+                                          &s->nvic.register_locks[i],
+                                          locks[i], 1);
+    }
+    QEMU_BUILD_BUG_ON(ARRAY_SIZE(exceptions) !=
+                      ARRAY_SIZE(s->cpu->m_fp_exceptions));
+    for (size_t i = 0; i < ARRAY_SIZE(exceptions); i++) {
+        qdev_init_gpio_out_named(dev, &s->cpu->m_fp_exceptions[i],
+                                exceptions[i], 1);
+    }
+}
+
 static void armv7m_realize(DeviceState *dev, Error **errp)
 {
     ARMv7MState *s = ARMV7M(dev);
@@ -724,6 +759,9 @@ static void armv7m_realize(DeviceState *dev, Error **errp)
     qdev_pass_gpios(DEVICE(&s->nvic), dev, "lockup");
     qdev_pass_gpios(DEVICE(&s->nvic), dev, "NMI");
     qdev_pass_gpios(DEVICE(&s->nvic), dev, "level-nmi");
+    if (arm_feature(&s->cpu->env, ARM_FEATURE_M_SECURITY)) {
+        armv7m_init_v8m_control(s);
+    }
     qdev_init_gpio_out_named(dev, &s->cpu->m_txev, "txev", 1);
     qdev_init_gpio_out_named(dev, &s->sleeping, "sleeping", 1);
     qdev_init_gpio_in_named(dev, armv7m_sleep_report_input,

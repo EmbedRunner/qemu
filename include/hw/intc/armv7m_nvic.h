@@ -35,6 +35,15 @@ typedef struct VecInfo {
     uint8_t level; /* external IRQs and the optional level-sensitive NMI */
 } VecInfo;
 
+typedef enum NVICRegisterLock {
+    NVIC_LOCK_S_VTOR_AIRCR,
+    NVIC_LOCK_NS_VTOR,
+    NVIC_LOCK_S_MPU,
+    NVIC_LOCK_NS_MPU,
+    NVIC_LOCK_SAU,
+    NVIC_LOCK_COUNT,
+} NVICRegisterLock;
+
 struct NVICState {
     /*< private >*/
     SysBusDevice parent_obj;
@@ -58,6 +67,9 @@ struct NVICState {
     /* The PRIGROUP field in AIRCR is banked */
     uint32_t prigroup[M_REG_NUM_BANKS];
     uint8_t num_prio_bits;
+
+    /* Level-sensitive register write protections supplied by the SoC. */
+    bool register_locks[NVIC_LOCK_COUNT];
 
     /* v8M NVIC_ITNS state (stored as a bool per bit) */
     bool itns[NVIC_MAX_VECTORS];
