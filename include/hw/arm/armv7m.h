@@ -42,6 +42,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(ARMv7MState, ARMV7M)
  * + Named GPIO output SYSRESETREQ: signalled for guest AIRCR.SYSRESETREQ.
  *   If this GPIO is not wired up then the NVIC will default to performing
  *   a qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET).
+ * + Named GPIO output lockup: pulse after entering architectural Lockup.
  * + Named GPIO input NMI: assert a pending NMI.
  * + Named GPIO input level-nmi: pend an NMI and keep re-pending it on
  *   exception return while the input is high.

@@ -466,6 +466,13 @@ int armv7m_nvic_raw_execution_priority(NVICState *s)
     return s->exception_prio;
 }
 
+static void nvic_report_lockup(void *opaque)
+{
+    NVICState *s = opaque;
+
+    qemu_irq_pulse(s->lockup);
+}
+
 /*
  * Enter Lockup without pending a lower-priority fault. In Armv7-M, a
  * pending NMI may preempt priority -1 Lockup. Priority -2 Lockup must
@@ -475,11 +482,22 @@ static void nvic_lockup(NVICState *s, int priority)
 {
     CPUState *cs = CPU(s->cpu);
     CPUARMState *env = &s->cpu->env;
+    bool report = qemu_irq_is_connected(s->lockup) &&
+                  !arm_v7m_is_locked_up(env);
 
     env->halt_reason = priority == -1 && arm_feature(env, ARM_FEATURE_V7) &&
                        !arm_feature(env, ARM_FEATURE_V8) ?
                        HALT_LOCKUP_NMI : HALT_LOCKUP;
     cpu_interrupt(cs, CPU_INTERRUPT_HALT);
+
+    if (report) {
+        /*
+         * Let exception handling finish before the board can respond with a
+         * reset. An expired virtual timer also works from a TCG helper that
+         * cannot read the instruction-counted clock yet.
+         */
+        timer_mod_ns(&s->lockup_timer, 0);
+    }
 }
 
 uint8_t armv7m_nvic_mask_priority(NVICState *s, uint8_t prio)
@@ -2711,6 +2729,24 @@ static const VMStateDescription vmstate_nvic_security = {
     }
 };
 
+static bool nvic_lockup_report_needed(void *opaque)
+{
+    NVICState *s = opaque;
+
+    return timer_pending(&s->lockup_timer);
+}
+
+static const VMStateDescription vmstate_nvic_lockup_report = {
+    .name = "armv7m_nvic/lockup-report",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = nvic_lockup_report_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_TIMER(lockup_timer, NVICState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_nvic = {
     .name = "armv7m_nvic",
     .version_id = 4,
@@ -2724,6 +2760,7 @@ static const VMStateDescription vmstate_nvic = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_nvic_security,
+        &vmstate_nvic_lockup_report,
         NULL
     }
 };
@@ -2744,6 +2781,7 @@ static void armv7m_nvic_reset_hold(Object *obj, ResetType type)
     bool level_nmi = s->vectors[ARMV7M_EXCP_NMI].level;
     int resetprio;
 
+    timer_del(&s->lockup_timer);
     memset(s->vectors, 0, sizeof(s->vectors));
     memset(s->sec_vectors, 0, sizeof(s->sec_vectors));
     s->prigroup[M_REG_NS] = 0;
@@ -2896,10 +2934,21 @@ static void armv7m_nvic_instance_init(Object *obj)
 
     sysbus_init_irq(sbd, &nvic->excpout);
     qdev_init_gpio_out_named(dev, &nvic->sysresetreq, "SYSRESETREQ", 1);
+    qdev_init_gpio_out_named(dev, &nvic->lockup, "lockup", 1);
+    timer_init_ns(&nvic->lockup_timer, QEMU_CLOCK_VIRTUAL, nvic_report_lockup,
+                  nvic);
     qdev_init_gpio_in_named(dev, nvic_systick_trigger, "systick-trigger",
                             M_REG_NUM_BANKS);
     qdev_init_gpio_in_named(dev, nvic_nmi_trigger, "NMI", 1);
     qdev_init_gpio_in_named(dev, nvic_level_nmi, "level-nmi", 1);
+}
+
+static void armv7m_nvic_instance_finalize(Object *obj)
+{
+    NVICState *s = NVIC(obj);
+
+    timer_del(&s->lockup_timer);
+    timer_deinit(&s->lockup_timer);
 }
 
 static void armv7m_nvic_class_init(ObjectClass *klass, const void *data)
@@ -2918,6 +2967,7 @@ static const TypeInfo armv7m_nvic_info = {
     .name          = TYPE_NVIC,
     .parent        = TYPE_SYS_BUS_DEVICE,
     .instance_init = armv7m_nvic_instance_init,
+    .instance_finalize = armv7m_nvic_instance_finalize,
     .instance_size = sizeof(NVICState),
     .class_init    = armv7m_nvic_class_init,
     .class_size    = sizeof(SysBusDeviceClass),

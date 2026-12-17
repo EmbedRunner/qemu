@@ -13,6 +13,7 @@
 #include "target/arm/cpu-qom.h"
 #include "hw/core/sysbus.h"
 #include "hw/timer/armv7m_systick.h"
+#include "qemu/timer.h"
 #include "qom/object.h"
 
 #define TYPE_NVIC "armv7m_nvic"
@@ -81,6 +82,8 @@ struct NVICState {
     uint32_t num_irq;
     qemu_irq excpout;
     qemu_irq sysresetreq;
+    qemu_irq lockup;
+    QEMUTimer lockup_timer;
 };
 
 /* Interface between CPU and Interrupt controller.  */

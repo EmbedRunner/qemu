@@ -643,6 +643,7 @@ static void armv7m_realize(DeviceState *dev, Error **errp)
      */
     qdev_pass_gpios(DEVICE(&s->nvic), dev, NULL);
     qdev_pass_gpios(DEVICE(&s->nvic), dev, "SYSRESETREQ");
+    qdev_pass_gpios(DEVICE(&s->nvic), dev, "lockup");
     qdev_pass_gpios(DEVICE(&s->nvic), dev, "NMI");
     qdev_pass_gpios(DEVICE(&s->nvic), dev, "level-nmi");
     qdev_init_gpio_out_named(dev, &s->cpu->m_txev, "txev", 1);
