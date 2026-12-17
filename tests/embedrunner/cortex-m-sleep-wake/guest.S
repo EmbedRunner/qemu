@@ -83,10 +83,26 @@ measure_wake:
     str r0, [r4, #8]
 
 done:
+#ifdef EXPECTED_COUNT
+    ldr r0, [r4, #12]
+    cmp r0, #1
+    bne fault
+    ldr r0, [r4, #8]
+    ldr r1, =EXPECTED_COUNT
+    subs r0, r1
+    adds r0, #7
+    cmp r0, #14           /* Same +/-7 ticks as assert_delay. */
+    bhi fault
+    movs r0, #0x18        /* SYS_EXIT */
+    ldr r1, =0x20026      /* ADP_Stopped_ApplicationExit */
+    bkpt #0xab
+    b fault
+#else
     movs r0, #2
     str r0, [r4]
 1:  wfi
     b 1b
+#endif
 
 .thumb_func
 systick:

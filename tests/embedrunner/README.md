@@ -46,7 +46,8 @@ The regression covers WFI, WFE, SLEEPONEXIT, waits skipped by an already
 pending wake, and migration after the wake interrupt has been cleared.
 It checks local timer dispatch with fixed icount, fallback for earlier or
 coincident SysTick deadlines, and execution with host sleep or a connected
-debugger. Dispatch assertions use QEMU's log trace backend.
+debugger. A standalone guest also checks its interrupt count and delay in
+record and replay modes. Dispatch assertions use QEMU's log trace backend.
 
 ## WFI instruction-accounting regression
 

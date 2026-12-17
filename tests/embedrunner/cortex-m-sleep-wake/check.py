@@ -23,24 +23,28 @@ WARP_TRACE = "icount_warp_to_cpu_wake deadline "
 SYSTICK_TRACE = "systick_timer_tick systick tick"
 
 
+def write_node(node, slow, fast):
+    node.write_text(json.dumps({
+        "format": "digilator-node", "version": 1, "node": "sleep-check",
+        "cpu": {"path": "cpu", "type": "armv7m", "properties": {
+            "cpu-type": "cortex-m33-arm-cpu", "num-irq": 8,
+            "sleep-wake-delay-ns": slow, "sleep-wake-fast-delay-ns": fast}},
+        "arena": {"size": 0x20000, "memories": [
+            {"path": "flash", "base": 0, "offset": 0, "size": 0x10000,
+             "read_only": True},
+            {"path": "sram", "base": SRAM, "offset": 0x10000,
+             "size": 0x10000, "read_only": False}]},
+        "devices": [], "crossings": [], "wires": [], "proxy_regions": [],
+    }))
+
+
 class SleepEngine(Engine):
     def __init__(self, stack, binary, work, name, slow=0, fast=0,
                  *, incoming=False, sleep="off", gdb=False):
         self.log = work / (name + ".log")
         output = stack.enter_context(self.log.open("wb"))
         node = work / (name + ".json")
-        node.write_text(json.dumps({
-            "format": "digilator-node", "version": 1, "node": "sleep-check",
-            "cpu": {"path": "cpu", "type": "armv7m", "properties": {
-                "cpu-type": "cortex-m33-arm-cpu", "num-irq": 8,
-                "sleep-wake-delay-ns": slow, "sleep-wake-fast-delay-ns": fast}},
-            "arena": {"size": 0x20000, "memories": [
-                {"path": "flash", "base": 0, "offset": 0, "size": 0x10000,
-                 "read_only": True},
-                {"path": "sram", "base": SRAM, "offset": 0x10000,
-                 "size": 0x10000, "read_only": False}]},
-            "devices": [], "crossings": [], "wires": [], "proxy_regions": [],
-        }))
+        write_node(node, slow, fast)
         qtest = work / (name + ".qt")
         qmp = work / (name + ".qmp")
         args = [binary, "-machine", f"dgl-node,desc={node}", "-display", "none",
@@ -198,7 +202,26 @@ def check_migration(binary, work):
         dest.assert_warps(0)
 
 
-def prepare(work):
+def check_replay(binary, work):
+    # No QTest or monitor input during replay. The guest checks its own
+    # interrupt count and delay before exiting through semihosting.
+    node = work / "replay.json"
+    write_node(node, SLOW, 0)
+    prepare(work, standalone=True)
+    for mode in ["record", "replay"]:
+        icount = f"shift=3,sleep=off,rr={mode},rrfile={work}/wake.rr"
+        args = [binary, "-machine", f"dgl-node,desc={node}", "-display", "none",
+                "-serial", "none", "-nodefaults", "-kernel", work / "guest.elf",
+                "-semihosting-config", "enable=on,target=native",
+                "-icount", icount, "-trace", "enable=icount_warp_to_cpu_wake",
+                "-trace", "enable=systick_timer_tick"]
+        run = subprocess.run(args, capture_output=True, text=True, timeout=10)
+        assert run.returncode == 0, run.stderr
+        assert run.stderr.count(SYSTICK_TRACE) == 1, run.stderr
+        assert WARP_TRACE not in run.stderr, run.stderr
+
+
+def prepare(work, *, standalone=False):
     host = next(line[6:] for line in subprocess.check_output(
         ["rustc", "-vV"], text=True).splitlines() if line.startswith("host: "))
     sysroot = Path(subprocess.check_output(
@@ -209,8 +232,10 @@ def prepare(work):
     script = work / "guest.ld"
     script.write_text("ENTRY(start)\nSECTIONS { .text 0 : { *(.text*) } }\n")
     obj = work / "guest.o"
+    expected = RELOAD - SLOW * HCLK // 1_000_000_000
+    flags = [f"-DEXPECTED_COUNT={expected}"] if standalone else []
     subprocess.run([clang, "--target=arm-none-eabi", "-mcpu=cortex-m33", "-mthumb",
-                    "-c", HERE / "guest.S", "-o", obj], check=True)
+                    *flags, "-c", HERE / "guest.S", "-o", obj], check=True)
     subprocess.run([lld, "-flavor", "gnu", "-T", script, obj,
                     "-o", work / "guest.elf"], check=True)
 
@@ -234,7 +259,8 @@ def main():
         check_dispatch_modes(binary, work)
         check_event(binary, work)
         check_migration(binary, work)
-    print("PASS Cortex-M33 wake timing, scheduler guards and snapshot")
+        check_replay(binary, work)
+    print("PASS Cortex-M33 wake timing, scheduler guards, snapshot and replay")
 
 
 if __name__ == "__main__":
