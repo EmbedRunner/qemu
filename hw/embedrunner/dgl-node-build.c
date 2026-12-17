@@ -46,7 +46,7 @@
 
 
 #define DGL_DESC_FORMAT "digilator-node"
-#define DGL_DESC_VERSION 4
+#define DGL_DESC_VERSION 5
 #define DGL_ARENA_ALIGN (64 * KiB)
 
 /* ---- Building the node ---------------------------------------------------- */
@@ -232,9 +232,19 @@ static MemoryRegion *dgl_arena(DglNodeMachineState *s, MachineState *machine, ui
     return &s->private_arena;
 }
 
+/*
+ * A native controller owns the decode. Disabling the view exposes the
+ * underlying proxy again, including its access checks and fault behavior.
+ */
+static void dgl_ram_enable(void *opaque, int n, int level)
+{
+    memory_region_set_enabled(opaque, level != 0);
+}
+
 /* Maps the memories; returns the boot memory (first read-only one, else first). */
 static void dgl_build_memories(DglNodeMachineState *s, MachineState *machine, QDict *arena,
-                               hwaddr *boot_base, uint64_t *boot_size)
+                               uint64_t version, hwaddr *boot_base,
+                               uint64_t *boot_size)
 {
     MemoryRegion *sysmem = get_system_memory();
     uint64_t arena_size = dgl_desc_u64(arena, "size", "arena");
@@ -286,6 +296,27 @@ static void dgl_build_memories(DglNodeMachineState *s, MachineState *machine, QD
         }
         /* Ordinary read-only aliases still discard guest stores. */
         memory_region_init_alias(mr, OBJECT(s), path, target, offset, size);
+        if (qdict_haskey(m, "enable_line")) {
+            uint32_t line = dgl_desc_u32(m, "enable_line", path);
+            qemu_irq in;
+
+            if (version < 5 || read_only || mem->writes || !base ||
+                qdict_haskey(m, "aliases")) {
+                dgl_desc_fail("%s: expected one writable RAM view", path);
+            }
+            if (!s->ram_overlays) {
+                s->ram_overlays = g_ptr_array_new();
+            }
+            memory_region_set_enabled(mr, false);
+            memory_region_add_subregion_overlap(sysmem, base, mr, 1);
+            g_ptr_array_add(s->ram_overlays, mr);
+            in = qemu_allocate_irq(dgl_ram_enable, mr, 0);
+            if (!g_hash_table_insert(s->crossing_in, GUINT_TO_POINTER(line),
+                                     in)) {
+                dgl_desc_fail("%s: duplicate RAM enable line %u", path, line);
+            }
+            continue;
+        }
         memory_region_set_readonly(mr, read_only && !mem->writes);
         memory_region_add_subregion(sysmem, base, mr);
         dgl_map_aliases(s, m, "aliases", path, target, offset, size,
@@ -737,7 +768,7 @@ void dgl_build(DglNodeMachineState *s, MachineState *machine, QDict *desc)
         s->start_delayed = s->start_ns > 0;
     }
     dgl_build_memories(s, machine, dgl_desc_dict(desc, "arena", "description"),
-                       &boot_base, &boot_size);
+                       version, &boot_base, &boot_size);
     m_profile = dgl_build_cpus(s, desc, version);
     if (strcmp(boot_kind, "firmware") == 0 && !m_profile) {
         dgl_desc_fail("boot: kind \"firmware\" needs an \"%s\" CPU", TYPE_ARMV7M);

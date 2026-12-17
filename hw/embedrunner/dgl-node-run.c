@@ -655,8 +655,31 @@ static void dgl_vm_state_change(void *opaque, bool running, RunState state)
 /* ---- Async events from the core ------------------------------------------ */
 
 /*
- * Apply one event. Called with the BQL held. Returns false on Shutdown.
+ * A native write (for example through a single active byte lane) can
+ * modify backing RAM even while the CPU sees the proxy. Translate through
+ * the declared view for invalidations only, without enabling CPU access.
  */
+static MemoryRegion *dgl_invalidation_target(DglNodeMachineState *s,
+                                             hwaddr addr, hwaddr *offset,
+                                             hwaddr *len)
+{
+    if (s->ram_overlays) {
+        for (unsigned i = 0; i < s->ram_overlays->len; i++) {
+            MemoryRegion *mr = g_ptr_array_index(s->ram_overlays, i);
+            hwaddr size = memory_region_size(mr);
+            hwaddr delta = addr - mr->addr;
+
+            if (addr >= mr->addr && delta < size) {
+                *offset = mr->alias_offset + delta;
+                *len = MIN(*len, size - delta);
+                return mr->alias;
+            }
+        }
+    }
+    return address_space_translate(&address_space_memory, addr, offset, len,
+                                   false, MEMTXATTRS_UNSPECIFIED);
+}
+
 /* A stopped VM is a serial context for a conservative whole-TB flush.
  * Validate the requested guest-physical range, including aliases, against this
  * machine's shared RAM before acknowledging it. */
@@ -668,9 +691,8 @@ static bool dgl_valid_invalidation(DglNodeMachineState *s, uint64_t addr, uint64
     rcu_read_lock();
     while (len) {
         hwaddr translated, chunk = len;
-        MemoryRegion *mr = address_space_translate(&address_space_memory, addr,
-                                                   &translated, &chunk, false,
-                                                   MEMTXATTRS_UNSPECIFIED);
+        MemoryRegion *mr = dgl_invalidation_target(s, addr, &translated,
+                                                   &chunk);
         MemoryRegion *ram = MACHINE(s)->ram;
         bool managed = ram && memory_region_is_rom_device_view(mr) &&
                        memory_region_get_ram_addr(mr) ==
@@ -688,15 +710,15 @@ static bool dgl_valid_invalidation(DglNodeMachineState *s, uint64_t addr, uint64
 
 /* Invalidate by QEMU RAM-block offset, not by guest physical address. Aliases
  * translate to the same backing block. Call with BQL held after validation. */
-static void dgl_invalidate_live(uint64_t addr, uint64_t len)
+static void dgl_invalidate_live(DglNodeMachineState *s, uint64_t addr,
+                                uint64_t len)
 {
 #ifdef CONFIG_TCG
     rcu_read_lock();
     while (len) {
         hwaddr translated, chunk = len;
-        MemoryRegion *mr = address_space_translate(&address_space_memory, addr,
-                                                   &translated, &chunk, false,
-                                                   MEMTXATTRS_UNSPECIFIED);
+        MemoryRegion *mr = dgl_invalidation_target(s, addr, &translated,
+                                                   &chunk);
         ram_addr_t start = memory_region_get_ram_addr(mr) + translated;
         tb_invalidate_phys_range(NULL, start, start + chunk - 1);
         addr += chunk;
@@ -936,7 +958,7 @@ static bool dgl_apply_event(DglNodeMachineState *s, const DglEvent *ev)
         if (valid) {
 #ifdef CONFIG_TCG
             if (runstate_is_running()) {
-                dgl_invalidate_live(ev->addr, ev->range_len);
+                dgl_invalidate_live(s, ev->addr, ev->range_len);
             } else {
                 tb_flush__exclusive_or_serial();
             }

@@ -365,6 +365,7 @@ static void dgl_node_instance_finalize(Object *obj)
     dgl_link_close(s->link);
     s->link = NULL;
     g_free(s->link_name);
+    g_clear_pointer(&s->ram_overlays, g_ptr_array_unref);
     g_free(s->desc_path);
     g_free(s->node_name);
 }

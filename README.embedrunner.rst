@@ -42,6 +42,12 @@ license texts included in ``firmware/imx6q-disk``.
 Patch inventory
 ---------------
 
+* DGL-285, D-189 integration, gated RAM views. Version 5 descriptions
+  can expose a writable slice of the shared arena above an MMIO proxy.
+  The native controller supplies its enable level. The bridge restores the
+  levels with the machine and invalidates writes to backing memory even
+  when a view is hidden. No STM32 register decoding lives in the bridge.
+
 Cortex-M qualification and controlled memory (D-130 tracking rule):
 
 * DGL-195.1.31.1.1 and .7.1, D-161 CPU exception, 5d020b8853.
