@@ -332,6 +332,12 @@ static void create_processes(GDBState *s)
     gdb_create_default_process(s);
 }
 
+bool gdbserver_is_connected(void)
+{
+    assert(bql_locked());
+    return qemu_chr_fe_backend_open(&gdbserver_system_state.chr);
+}
+
 bool gdbserver_start(const char *device, Error **errp)
 {
     Chardev *chr = NULL;

@@ -58,6 +58,9 @@ typedef struct QEMUClock {
 QEMUTimerListGroup main_loop_tlg;
 static QEMUClock qemu_clocks[QEMU_CLOCK_MAX];
 
+/* Set only during the first virtual timer dispatch in the vCPU scheduler. */
+static __thread int64_t *cpu_wake_expiry;
+
 /* A QEMUTimerList is a list of timers attached to a clock. More
  * than one QEMUTimerList can be attached to each clock, for instance
  * used by different AioContexts / threads. Each clock also has
@@ -69,6 +72,7 @@ struct QEMUTimerList {
     QEMUClock *clock;
     QemuMutex active_timers_lock;
     QEMUTimer *active_timers;
+    unsigned dispatching; /* callbacks in progress, under active_timers_lock */
     QLIST_ENTRY(QEMUTimerList) list;
     QEMUTimerListNotifyCB *notify_cb;
     void *notify_opaque;
@@ -465,6 +469,10 @@ void timer_mod_ns(QEMUTimer *ts, int64_t expire_time)
     qemu_mutex_lock(&timer_list->active_timers_lock);
     timer_del_locked(timer_list, ts);
     rearm = timer_mod_ns_locked(timer_list, ts, expire_time);
+    if ((ts->attributes & QEMU_TIMER_ATTR_CPU_WAKE) && cpu_wake_expiry &&
+        timer_list == main_loop_tlg.tl[QEMU_CLOCK_VIRTUAL]) {
+        *cpu_wake_expiry = ts->expire_time;
+    }
     qemu_mutex_unlock(&timer_list->active_timers_lock);
 
     if (rearm) {
@@ -562,6 +570,7 @@ bool timerlist_run_timers(QEMUTimerList *timer_list)
      */
     current_time = qemu_clock_get_ns(timer_list->clock->type);
     qemu_mutex_lock(&timer_list->active_timers_lock);
+    timer_list->dispatching++;
     while ((ts = timer_list->active_timers)) {
         if (!timer_expired_ns(ts, current_time)) {
             /* No expired timers left.  The checkpoint can be skipped
@@ -577,8 +586,7 @@ bool timerlist_run_timers(QEMUTimerList *timer_list)
             && timer_list->clock->type == QEMU_CLOCK_VIRTUAL
             && !(ts->attributes & QEMU_TIMER_ATTR_EXTERNAL)
             && !replay_checkpoint(CHECKPOINT_CLOCK_VIRTUAL)) {
-            qemu_mutex_unlock(&timer_list->active_timers_lock);
-            goto out;
+            break;
         }
 
         /* remove timer from the list before calling the callback */
@@ -595,6 +603,7 @@ bool timerlist_run_timers(QEMUTimerList *timer_list)
 
         progress = true;
     }
+    timer_list->dispatching--;
     qemu_mutex_unlock(&timer_list->active_timers_lock);
 
 out:
@@ -605,6 +614,82 @@ out:
 bool qemu_clock_run_timers(QEMUClockType type)
 {
     return timerlist_run_timers(main_loop_tlg.tl[type]);
+}
+
+int64_t qemu_clock_run_virtual_timers_for_icount(void)
+{
+    int64_t expires = -1;
+
+    assert(bql_locked());
+    assert(!cpu_wake_expiry);
+    cpu_wake_expiry = &expires;
+    qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL);
+    cpu_wake_expiry = NULL;
+    return expires;
+}
+
+bool qemu_clock_try_warp_to_cpu_wake(int64_t expires, void (*advance)(int64_t))
+{
+    QEMUClock *clock = qemu_clock_ptr(QEMU_CLOCK_VIRTUAL);
+    QEMUTimerList *main = main_loop_tlg.tl[QEMU_CLOCK_VIRTUAL];
+    QEMUTimerList *tl;
+    QEMUTimerList *unlocked;
+    QEMUTimer *head;
+    int64_t now;
+    bool warped = false;
+
+    assert(bql_locked());
+    if (!clock->enabled || qemu_mutex_trylock(&main->active_timers_lock)) {
+        return false;
+    }
+
+    head = main->active_timers;
+    if (main->dispatching || !head || head->expire_time != expires ||
+        !(head->attributes & QEMU_TIMER_ATTR_CPU_WAKE) ||
+        (head->attributes & QEMU_TIMER_ATTR_EXTERNAL) ||
+        timer_expired_ns(head->next, expires)) {
+        goto out_main;
+    }
+
+    /*
+     * Other AioContexts may add, cancel or dispatch virtual timers without
+     * the BQL. Keep the lists stable through the clock update and fall back
+     * on contention, an in-flight callback, or an earlier or equal deadline.
+     */
+    QLIST_FOREACH(tl, &clock->timerlists, list) {
+        if (tl == main) {
+            continue;
+        }
+        if (qemu_mutex_trylock(&tl->active_timers_lock)) {
+            break;
+        }
+        if (tl->dispatching || timer_expired_ns(tl->active_timers, expires)) {
+            qemu_mutex_unlock(&tl->active_timers_lock);
+            break;
+        }
+    }
+
+    if (!tl) {
+        now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        if (expires > now) {
+            advance(expires - now);
+            warped = true;
+        }
+    }
+
+    unlocked = tl;
+    QLIST_FOREACH(tl, &clock->timerlists, list) {
+        if (tl == unlocked) {
+            break;
+        }
+        if (tl != main) {
+            qemu_mutex_unlock(&tl->active_timers_lock);
+        }
+    }
+
+out_main:
+    qemu_mutex_unlock(&main->active_timers_lock);
+    return warped;
 }
 
 void timerlistgroup_init(QEMUTimerListGroup *tlg,

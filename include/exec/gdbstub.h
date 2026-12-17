@@ -59,6 +59,9 @@ void gdb_unregister_coprocessor_all(CPUState *cpu);
  */
 bool gdbserver_start(const char *port_or_device, Error **errp);
 
+/* Is a debugger connected to the system-emulation GDB stub? BQL required. */
+bool gdbserver_is_connected(void);
+
 /**
  * gdb_feature_builder_init() - Initialize GDBFeatureBuilder.
  * @builder: The builder to be initialized.

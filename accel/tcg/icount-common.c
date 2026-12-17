@@ -36,6 +36,10 @@
 #include "system/runstate.h"
 #include "hw/core/cpu.h"
 #include "exec/icount.h"
+#include "exec/gdbstub.h"
+#include "migration/misc.h"
+#include "qemu/rcu.h"
+#include "tcg-accel-ops-icount.h"
 #include "system/cpu-timers-internal.h"
 
 /*
@@ -289,6 +293,47 @@ static void icount_timer_cb(void *opaque)
     icount_warp_rt();
 }
 
+static void icount_warp_forward(int64_t deadline)
+{
+    seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                       &timers_state.vm_clock_lock);
+    qatomic_set(&timers_state.qemu_icount_bias,
+                timers_state.qemu_icount_bias + deadline);
+    seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                         &timers_state.vm_clock_lock);
+}
+
+bool icount_try_warp_to_cpu_wake(int64_t expires)
+{
+    CPUState *cpu = current_cpu;
+
+    assert(bql_locked());
+    assert(qemu_in_vcpu_thread());
+
+    if (icount_sleep || icount_enabled() != ICOUNT_PRECISE ||
+        replay_mode != REPLAY_MODE_NONE || qtest_enabled() ||
+        cpu != first_cpu || CPU_NEXT(cpu) ||
+        !runstate_is_running() || cpu->stopped || cpu->unplug ||
+        cpu->running || cpu->icount_budget || !cpu->halted ||
+        qatomic_read(&cpu->memory_stall) || qatomic_read(&cpu->clock_stopped) ||
+        cpu->singlestep_flags || !QTAILQ_EMPTY(&cpu->breakpoints) ||
+        !QTAILQ_EMPTY(&cpu->watchpoints) || gdbserver_is_connected() ||
+        migration_is_running() || !cpu_thread_is_idle(cpu) ||
+        qemu_system_event_pending()) {
+        return false;
+    }
+
+    /* Leave queued main-loop work, including asynchronous inputs, in order. */
+    WITH_RCU_READ_LOCK_GUARD() {
+        if (aio_compute_timeout(qemu_get_aio_context()) == 0 ||
+            aio_compute_timeout(iohandler_get_aio_context()) == 0) {
+            return false;
+        }
+    }
+
+    return qemu_clock_try_warp_to_cpu_wake(expires, icount_warp_forward);
+}
+
 void icount_start_warp_timer(void)
 {
     int64_t clock;
@@ -368,12 +413,7 @@ void icount_start_warp_timer(void)
              * It is useful when we want a deterministic execution time,
              * isolated from host latencies.
              */
-            seqlock_write_lock(&timers_state.vm_clock_seqlock,
-                               &timers_state.vm_clock_lock);
-            qatomic_set(&timers_state.qemu_icount_bias,
-                        timers_state.qemu_icount_bias + deadline);
-            seqlock_write_unlock(&timers_state.vm_clock_seqlock,
-                                 &timers_state.vm_clock_lock);
+            icount_warp_forward(deadline);
             qemu_clock_notify(QEMU_CLOCK_VIRTUAL);
         } else {
             /*

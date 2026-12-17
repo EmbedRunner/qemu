@@ -436,6 +436,15 @@ static NotifierList shutdown_notifiers =
     NOTIFIER_LIST_INITIALIZER(shutdown_notifiers);
 static uint32_t wakeup_reason_mask = ~(1 << QEMU_WAKEUP_REASON_NONE);
 
+/* Check for main-loop run-state work without consuming the request. */
+bool qemu_system_event_pending(void)
+{
+    assert(bql_locked());
+    return reset_requested || qatomic_read(&shutdown_requested) ||
+           powerdown_requested || debug_requested || suspend_requested ||
+           wakeup_reason || qemu_vmstop_pending();
+}
+
 ShutdownCause qemu_shutdown_requested_get(void)
 {
     return shutdown_requested;

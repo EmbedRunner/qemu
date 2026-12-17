@@ -682,8 +682,9 @@ static void armv7m_realize(DeviceState *dev, Error **errp)
         s->cpu->m_sleep_released = &s->sleep_released;
     }
     if (s->sleep_wake_delay_ns || s->sleep_wake_fast_delay_ns) {
-        s->sleep_wake_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
-                                           armv7m_finish_sleep_wake, s);
+        s->sleep_wake_timer = timer_new_full(NULL, QEMU_CLOCK_VIRTUAL, SCALE_NS,
+                                            QEMU_TIMER_ATTR_CPU_WAKE,
+                                            armv7m_finish_sleep_wake, s);
         s->cpu->m_sleep_prepare = armv7m_sleep_prepare;
         s->cpu->m_sleep_notify = armv7m_notify_sleep;
         s->cpu->m_sleep_wake = armv7m_start_sleep_wake;

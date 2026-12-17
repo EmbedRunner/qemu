@@ -33,6 +33,7 @@
 #include "tcg-accel-ops.h"
 #include "tcg-accel-ops-icount.h"
 #include "tcg-accel-ops-rr.h"
+#include "trace.h"
 
 static int64_t icount_get_limit(void)
 {
@@ -85,7 +86,16 @@ void icount_handle_deadline(void)
      * (i.e., there is no checkpoint)
      */
     if (deadline == 0) {
-        icount_notify_aio_contexts();
+        int64_t wake;
+
+        qemu_clock_notify(QEMU_CLOCK_VIRTUAL);
+        wake = qemu_clock_run_virtual_timers_for_icount();
+
+        /* One additional dispatch after an idle CPU's wake timer was armed. */
+        if (wake >= 0 && icount_try_warp_to_cpu_wake(wake)) {
+            trace_icount_warp_to_cpu_wake(wake);
+            icount_notify_aio_contexts();
+        }
     }
 }
 

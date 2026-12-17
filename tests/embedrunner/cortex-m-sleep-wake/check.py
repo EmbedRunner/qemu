@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Exercise the local Cortex-M33 wake delay with TCG and virtual time."""
+"""Exercise Cortex-M33 wake timing and its TCG virtual timer dispatch."""
 import contextlib
 import json
 import os
@@ -19,10 +19,13 @@ SLOW = 16_000
 FAST = 4_000
 HCLK = 168_000_000
 RELOAD = 8191
+WARP_TRACE = "icount_warp_to_cpu_wake deadline "
+SYSTICK_TRACE = "systick_timer_tick systick tick"
 
 
 class SleepEngine(Engine):
-    def __init__(self, stack, binary, work, name, slow=0, fast=0, incoming=False):
+    def __init__(self, stack, binary, work, name, slow=0, fast=0,
+                 *, incoming=False, sleep="off", gdb=False):
         self.log = work / (name + ".log")
         output = stack.enter_context(self.log.open("wb"))
         node = work / (name + ".json")
@@ -42,9 +45,14 @@ class SleepEngine(Engine):
         qmp = work / (name + ".qmp")
         args = [binary, "-machine", f"dgl-node,desc={node}", "-display", "none",
                 "-serial", "none", "-nodefaults", "-kernel", work / "guest.elf",
-                "-S", "-icount", "shift=3,sleep=off",
+                "-S", "-icount", f"shift=3,sleep={sleep}",
                 "-qtest", f"unix:{qtest},server=on,wait=off",
-                "-qmp", f"unix:{qmp},server=on,wait=off"]
+                "-qmp", f"unix:{qmp},server=on,wait=off",
+                "-trace", "enable=icount_warp_to_cpu_wake",
+                "-trace", "enable=systick_timer_tick"]
+        if gdb:
+            self.gdb = work / (name + ".gdb")
+            args += ["-gdb", f"unix:{self.gdb},server=on,wait=off"]
         if incoming:
             args += ["-incoming", f"file:{work}/migration"]
         self.proc = subprocess.Popen(args, stdout=output, stderr=output)
@@ -55,6 +63,10 @@ class SleepEngine(Engine):
             setattr(self, attribute, stream)
         self.monitor.readline()
         self.qmp("qmp_capabilities")
+
+    def assert_warps(self, wanted):
+        log = self.log.read_text()
+        assert log.count(WARP_TRACE) == wanted, log[-2000:]
 
     def gpio(self, name, level):
         self.qt(f"set_irq_in /machine/armv7m {name} 0 {level}")
@@ -87,7 +99,10 @@ def measure(binary, work, mode, slow, fast, selector):
         engine.gpio("sleep-wake-fast", selector)
         engine.qmp("cont")
         engine.wait_marker(2)
-        assert engine.read(SRAM + 12) == {2: 2, 4: 0}.get(mode, 1)
+        interrupts = {2: 2, 4: 0}.get(mode, 1)
+        assert engine.read(SRAM + 12) == interrupts
+        delay = fast if selector else slow
+        engine.assert_warps(interrupts if delay else 0)
         return engine.read(SRAM + 8), engine.read(SRAM + 16)
 
 
@@ -95,6 +110,44 @@ def assert_delay(countdown_ticks, ns):
     expected = ns * HCLK / 1_000_000_000
     # SysTick rounds its tick interval and icount batches 8 ns instructions.
     assert abs(countdown_ticks - expected) < 8, (countdown_ticks, expected)
+
+
+def check_competing_deadline(binary, work):
+    # The periodic SysTick that requested wake also has a future wrap timer.
+    period = (RELOAD + 1) * 1_000_000_000 // HCLK
+    for extra in [0, 1000]:
+        with contextlib.ExitStack() as stack:
+            engine = SleepEngine(stack, binary, work, f"compete-{extra}",
+                                 period + extra)
+            engine.qmp("cont")
+            engine.wait_marker(2)
+            engine.assert_warps(0)
+            assert engine.log.read_text().count(SYSTICK_TRACE) == 2
+            assert_delay(RELOAD - engine.read(SRAM + 8), extra)
+
+
+def check_dispatch_modes(binary, work):
+    with contextlib.ExitStack() as stack:
+        engine = SleepEngine(stack, binary, work, "host-sleep", SLOW,
+                             sleep="on")
+        engine.qmp("cont")
+        engine.wait_marker(2)
+        engine.assert_warps(0)
+
+    for connected in [False, True]:
+        with contextlib.ExitStack() as stack:
+            engine = SleepEngine(stack, binary, work, f"gdb-{connected}", SLOW,
+                                 gdb=True)
+            if connected:
+                debugger = stack.enter_context(engine.connect(engine.gdb))
+                debugger.settimeout(5)
+                # Wait until QEMU has accepted the transport and read a packet.
+                debugger.sendall(b"$?#3f")
+                assert debugger.recv(1) == b"+"
+            engine.qmp("cont")
+            engine.wait_marker(2)
+            engine.assert_warps(0 if connected else 1)
+            assert_delay(RELOAD - engine.read(SRAM + 8), SLOW)
 
 
 def check_event(binary, work):
@@ -113,6 +166,7 @@ def check_event(binary, work):
         engine.qmp("cont")
         engine.wait_marker(2)
         assert_delay(RELOAD - engine.read(SRAM + 8), FAST)
+        engine.assert_warps(0)
 
 
 def check_migration(binary, work):
@@ -140,6 +194,8 @@ def check_migration(binary, work):
         dest.qmp("cont")
         dest.wait_marker(2)
         assert_delay(RELOAD - dest.read(SRAM + 8), SLOW)
+        source.assert_warps(0)
+        dest.assert_warps(0)
 
 
 def prepare(work):
@@ -171,9 +227,14 @@ def main():
                                                       FAST, selector)
                 assert_delay(baseline - actual, 0 if mode == 4 else delay)
                 assert before_delayed_wait == before_wait
+        baseline, _ = measure(binary, work, 0, 0, 0, 0)
+        selected_zero, _ = measure(binary, work, 0, SLOW, 0, 1)
+        assert selected_zero == baseline
+        check_competing_deadline(binary, work)
+        check_dispatch_modes(binary, work)
         check_event(binary, work)
         check_migration(binary, work)
-    print("PASS Cortex-M33 WFI, WFE, SLEEPONEXIT and an in-flight wake snapshot")
+    print("PASS Cortex-M33 wake timing, scheduler guards and snapshot")
 
 
 if __name__ == "__main__":

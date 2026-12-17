@@ -63,14 +63,16 @@ typedef enum {
  * The following attributes are available:
  *
  * QEMU_TIMER_ATTR_EXTERNAL: drives external subsystem
+ * QEMU_TIMER_ATTR_CPU_WAKE: completes a local CPU wake after a virtual delay
  * QEMU_TIMER_ATTR_ALL: mask for all existing attributes
  *
- * Timers with this attribute do not recorded in rr mode, therefore it could be
- * used for the subsystems that operate outside the guest core. Applicable only
- * with virtual clock type.
+ * External timers are excluded from record/replay and can be used by
+ * subsystems that operate outside the guest core. Both attributes apply
+ * only to virtual timers.
  */
 
 #define QEMU_TIMER_ATTR_EXTERNAL ((int)BIT(0))
+#define QEMU_TIMER_ATTR_CPU_WAKE ((int)BIT(1))
 #define QEMU_TIMER_ATTR_ALL      0xffffffff
 
 typedef struct QEMUTimerList QEMUTimerList;
@@ -225,6 +227,19 @@ void qemu_clock_enable(QEMUClockType type, bool enabled);
  * Returns: true if any timer ran.
  */
 bool qemu_clock_run_timers(QEMUClockType type);
+
+/*
+ * Dispatch the main virtual timers and return the expiry time of a CPU wake
+ * timer armed during this dispatch, or -1. Called with the BQL held.
+ */
+int64_t qemu_clock_run_virtual_timers_for_icount(void);
+
+/*
+ * With the BQL held, call @advance with the time to @expires only if the
+ * newly armed CPU wake is still the sole earliest virtual timer.
+ * The callback must only update the clock and must not access timers.
+ */
+bool qemu_clock_try_warp_to_cpu_wake(int64_t expires, void (*advance)(int64_t));
 
 /**
  * qemu_clock_run_all_timers:
