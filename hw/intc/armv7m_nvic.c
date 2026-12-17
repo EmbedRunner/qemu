@@ -247,7 +247,8 @@ static void nvic_update_pending_state(NVICState *s, VecInfo *vec,
         int scr_bank = exc_targets_secure(s, irq) ? M_REG_S : M_REG_NS;
         /* SEVONPEND: interrupt going to pending is a WFE wakeup event */
         if (s->cpu->env.v7m.scr[scr_bank] & R_V7M_SCR_SEVONPEND_MASK) {
-            s->cpu->env.event_register = true;
+            qatomic_set(&s->cpu->env.event_register, true);
+            arm_m_sleep_wake(s->cpu);
             qemu_cpu_kick(CPU(s->cpu));
         }
     }

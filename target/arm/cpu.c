@@ -182,11 +182,20 @@ static bool arm_cpu_has_work(CPUState *cs)
     if (cpu->m_sleep_released && qatomic_read(cpu->m_sleep_released)) {
         return true;
     }
+    if (cpu->m_sleep_wake_state) {
+        switch (qatomic_read(cpu->m_sleep_wake_state)) {
+        case M_SLEEP_WAKE_PENDING:
+            return false;
+        case M_SLEEP_WAKE_READY:
+            return true;
+        }
+    }
 
     /*
      * A wake-up event should only wake us if we are halted on a WFE
      */
-    if (cpu->env.halt_reason == HALT_WFE && cpu->env.event_register) {
+    if (cpu->env.halt_reason == HALT_WFE &&
+        qatomic_read(&cpu->env.event_register)) {
         return true;
     }
 
@@ -904,6 +913,7 @@ static void arm_cpu_set_irq(void *opaque, int irq, int level)
     case ARM_CPU_NMI:
         if (level) {
             cpu_interrupt(cs, mask[irq]);
+            arm_m_sleep_wake(cpu);
         } else {
             cpu_reset_interrupt(cs, mask[irq]);
         }
@@ -923,13 +933,12 @@ static bool arm_cpu_internal_is_big_endian(CPUState *cs)
 }
 
 #ifdef CONFIG_TCG
-bool arm_cpu_exec_halt(CPUState *cs)
+static bool arm_cpu_try_leave_halt(CPUState *cs, ARMCPU *cpu)
 {
     bool leave_halt = cpu_has_work(cs);
 
     if (leave_halt) {
         /* We're about to come out of WFI/WFE: disable the WFxT timer */
-        ARMCPU *cpu = ARM_CPU(cs);
         if (cpu->wfxt_timer) {
             timer_del(cpu->wfxt_timer);
         }
@@ -941,6 +950,22 @@ bool arm_cpu_exec_halt(CPUState *cs)
         arm_m_sleep_notify(cpu, false);
     }
     return leave_halt;
+}
+
+bool arm_cpu_exec_halt(CPUState *cs)
+{
+    ARMCPU *cpu = ARM_CPU(cs);
+
+    if (cpu->m_sleep_wake) {
+        if (!cpu_has_work(cs)) {
+            return false;
+        }
+        /* Serialize leaving halt with a wake input and timer expiry. */
+        BQL_LOCK_GUARD();
+        arm_m_sleep_wake(cpu);
+        return arm_cpu_try_leave_halt(cs, cpu);
+    }
+    return arm_cpu_try_leave_halt(cs, cpu);
 }
 #endif
 

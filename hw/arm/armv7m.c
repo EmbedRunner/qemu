@@ -309,7 +309,7 @@ static ARMHaltReason armv7m_wait_reason(ARMv7MState *s)
 
 static bool armv7m_sleep_level(ARMv7MState *s)
 {
-    return s->sleep_report_enabled && s->sleeping &&
+    return qatomic_read(&s->sleep_report_enabled) && s->sleeping &&
            armv7m_wait_reason(s) != NOT_HALTED;
 }
 
@@ -328,11 +328,75 @@ static void armv7m_publish_sleep(void *opaque)
     }
 }
 
-static void armv7m_notify_sleep(void *opaque, bool defer)
+static void armv7m_finish_sleep_wake(void *opaque)
 {
     ARMv7MState *s = opaque;
 
+    qatomic_set(&s->sleep_wake_state, M_SLEEP_WAKE_READY);
+    qemu_cpu_kick(CPU(s->cpu));
+}
+
+static bool armv7m_sleep_wake_requested(ARMv7MState *s, ARMHaltReason reason)
+{
+    return reason != NOT_HALTED &&
+           (cpu_test_interrupt(CPU(s->cpu), CPU_INTERRUPT_HARD) ||
+            (reason == HALT_WFE && qatomic_read(&s->cpu->env.event_register)));
+}
+
+static void armv7m_start_sleep_wake(void *opaque)
+{
+    ARMv7MState *s = opaque;
+    uint32_t delay;
+    int64_t now;
+
     BQL_LOCK_GUARD();
+    if (s->sleep_wake_state != M_SLEEP_WAKE_IDLE ||
+        s->sleep_held || s->sleep_released ||
+        !armv7m_sleep_wake_requested(s, armv7m_wait_reason(s))) {
+        return;
+    }
+
+    delay = s->sleep_wake_fast ? s->sleep_wake_fast_delay_ns :
+                               s->sleep_wake_delay_ns;
+    if (!delay) {
+        armv7m_finish_sleep_wake(s);
+        return;
+    }
+    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    qatomic_set(&s->sleep_wake_state, M_SLEEP_WAKE_PENDING);
+    timer_mod_ns(s->sleep_wake_timer, MIN(now, INT64_MAX - delay) + delay);
+}
+
+static void armv7m_sleep_wake_input(void *opaque, int n, int level)
+{
+    ARMv7MState *s = opaque;
+
+    s->sleep_wake_fast = level != 0;
+}
+
+static void armv7m_notify_sleep(void *opaque, bool defer)
+{
+    ARMv7MState *s = opaque;
+    ARMHaltReason reason = armv7m_wait_reason(s);
+
+    if (!defer && reason != NOT_HALTED &&
+        !qatomic_read(&s->sleep_report_enabled) &&
+        !armv7m_sleep_wake_requested(s, reason)) {
+        /* An ordinary wait needs no BQL handoff before a wake arrives. */
+        return;
+    }
+    BQL_LOCK_GUARD();
+    if (s->sleep_wake_timer) {
+        if (armv7m_wait_reason(s) == NOT_HALTED) {
+            if (s->sleep_wake_state == M_SLEEP_WAKE_PENDING) {
+                timer_del(s->sleep_wake_timer);
+            }
+            qatomic_set(&s->sleep_wake_state, M_SLEEP_WAKE_IDLE);
+        } else {
+            /* Check for a wake that arrived during wait entry. */
+            armv7m_start_sleep_wake(s);
+        }
+    }
     if (defer) {
         /* Reset and input changes can run while applying a bridge reply. */
         if (armv7m_sleep_level(s) != s->sleep_report_level) {
@@ -348,9 +412,10 @@ static void armv7m_sleep_report_input(void *opaque, int n, int level)
 {
     ARMv7MState *s = opaque;
 
-    s->sleep_report_enabled = level != 0;
+    qatomic_set(&s->sleep_report_enabled, level != 0);
     qatomic_set(&s->cpu->m_sleep_notify,
-                s->sleep_report_enabled ? armv7m_notify_sleep : NULL);
+                (s->sleep_report_enabled || s->sleep_wake_timer) ?
+                armv7m_notify_sleep : NULL);
     armv7m_notify_sleep(s, true);
 }
 
@@ -359,10 +424,13 @@ static bool armv7m_sleep_prepare(void *opaque, bool wfe)
     ARMv7MState *s = opaque;
     CPUARMState *env = &s->cpu->env;
     qemu_irq request = wfe ? s->deep_wfe : s->deep_wfi;
+    bool deep = request && (env->v7m.scr[M_REG_NS] & R_V7M_SCR_SLEEPDEEP_MASK);
     bool already_awake;
 
-    if (!request || !(env->v7m.scr[M_REG_NS] & R_V7M_SCR_SLEEPDEEP_MASK)) {
-        return true;
+    if (!deep) {
+        return !s->sleep_wake_timer ||
+               (!(wfe && qatomic_xchg(&env->event_register, false)) &&
+                !cpu_has_work(CPU(s->cpu)));
     }
 
     BQL_LOCK_GUARD();
@@ -415,6 +483,7 @@ static void armv7m_event_input(void *opaque, int n, int level)
     }
 
     qatomic_set(&s->cpu->env.event_register, true);
+    arm_m_sleep_wake(s->cpu);
     qemu_cpu_kick(CPU(s->cpu));
     if (s->sleep_wait == HALT_WFE) {
         armv7m_queue_wake(s);
@@ -612,6 +681,14 @@ static void armv7m_realize(DeviceState *dev, Error **errp)
         s->cpu->m_sleep_held = &s->sleep_held;
         s->cpu->m_sleep_released = &s->sleep_released;
     }
+    if (s->sleep_wake_delay_ns || s->sleep_wake_fast_delay_ns) {
+        s->sleep_wake_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                           armv7m_finish_sleep_wake, s);
+        s->cpu->m_sleep_prepare = armv7m_sleep_prepare;
+        s->cpu->m_sleep_notify = armv7m_notify_sleep;
+        s->cpu->m_sleep_wake = armv7m_start_sleep_wake;
+        s->cpu->m_sleep_wake_state = &s->sleep_wake_state;
+    }
 
     if (s->coresight.dwt_comparators || s->coresight.fpb_code_comparators ||
         s->coresight.fpb_literal_comparators) {
@@ -650,6 +727,7 @@ static void armv7m_realize(DeviceState *dev, Error **errp)
     qdev_init_gpio_out_named(dev, &s->sleeping, "sleeping", 1);
     qdev_init_gpio_in_named(dev, armv7m_sleep_report_input,
                            "sleep-report-enable", 1);
+    qdev_init_gpio_in_named(dev, armv7m_sleep_wake_input, "sleep-wake-fast", 1);
     s->sleep_report_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                          armv7m_publish_sleep, s);
     qdev_init_gpio_in_named_with_opaque(dev, dgl_coresight_power_input,
@@ -870,6 +948,10 @@ static const Property armv7m_properties[] = {
     DEFINE_PROP_BOOL("erratum-563915", ARMv7MState, erratum_563915, false),
     DEFINE_PROP_BOOL("erratum-740455", ARMv7MState, erratum_740455, false),
     DEFINE_PROP_BOOL("erratum-463764", ARMv7MState, erratum_463764, false),
+    DEFINE_PROP_UINT32("sleep-wake-delay-ns", ARMv7MState,
+                       sleep_wake_delay_ns, 0),
+    DEFINE_PROP_UINT32("sleep-wake-fast-delay-ns", ARMv7MState,
+                       sleep_wake_fast_delay_ns, 0),
     DEFINE_PROP_BOOL("stop-on-no-cpu-clock", ARMv7MState, stop_on_no_cpu_clock,
                      false),
     DEFINE_PROP_BOOL("start-powered-off", ARMv7MState, start_powered_off,
@@ -965,7 +1047,8 @@ static int armv7m_sleep_report_post_load(void *opaque, int version_id)
     }
     /* The board restores the receiving device and the last output level. */
     qatomic_set(&s->cpu->m_sleep_notify,
-                s->sleep_report_enabled ? armv7m_notify_sleep : NULL);
+                (s->sleep_report_enabled || s->sleep_wake_timer) ?
+                armv7m_notify_sleep : NULL);
     return 0;
 }
 
@@ -981,6 +1064,60 @@ static const VMStateDescription vmstate_armv7m_sleep_report = {
         VMSTATE_BOOL(sleep_report_level, ARMv7MState),
         VMSTATE_UINT8(sleep_report_halt_reason, ARMv7MState),
         VMSTATE_TIMER_PTR(sleep_report_timer, ARMv7MState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static bool armv7m_sleep_wake_needed(void *opaque)
+{
+    return ARMV7M(opaque)->sleep_wake_timer != NULL;
+}
+
+static int armv7m_sleep_wake_pre_save(void *opaque)
+{
+    ARMv7MState *s = opaque;
+
+    s->sleep_wake_halt_reason = armv7m_wait_reason(s);
+    return 0;
+}
+
+static int armv7m_sleep_wake_pre_load(void *opaque)
+{
+    return armv7m_sleep_wake_needed(opaque) ? 0 : -EINVAL;
+}
+
+static int armv7m_sleep_wake_post_load(void *opaque, int version_id)
+{
+    ARMv7MState *s = opaque;
+    ARMHaltReason reason = s->sleep_wake_halt_reason;
+
+    if (!s->sleep_wake_timer ||
+        (reason != NOT_HALTED && reason != HALT_WFI && reason != HALT_WFE) ||
+        s->sleep_wake_state > M_SLEEP_WAKE_READY ||
+        (reason == NOT_HALTED && s->sleep_wake_state != M_SLEEP_WAKE_IDLE) ||
+        (timer_pending(s->sleep_wake_timer) !=
+         (s->sleep_wake_state == M_SLEEP_WAKE_PENDING))) {
+        return -EINVAL;
+    }
+    if (reason != NOT_HALTED) {
+        qatomic_set(&s->cpu->env.halt_reason, reason);
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_armv7m_sleep_wake = {
+    .name = "armv7m/sleep-wake",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = armv7m_sleep_wake_needed,
+    .pre_save = armv7m_sleep_wake_pre_save,
+    .pre_load = armv7m_sleep_wake_pre_load,
+    .post_load = armv7m_sleep_wake_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(sleep_wake_fast, ARMv7MState),
+        VMSTATE_UINT8(sleep_wake_state, ARMv7MState),
+        VMSTATE_UINT8(sleep_wake_halt_reason, ARMv7MState),
+        VMSTATE_TIMER_PTR(sleep_wake_timer, ARMv7MState),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -1072,6 +1209,7 @@ static const VMStateDescription vmstate_armv7m = {
     .subsections = (const VMStateDescription * const []) {
         &vmstate_armv7m_sleep,
         &vmstate_armv7m_sleep_report,
+        &vmstate_armv7m_sleep_wake,
         &vmstate_armv7m_lockup,
         &vmstate_armv7m_coresight,
         NULL

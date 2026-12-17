@@ -33,6 +33,18 @@ before restoring the clock.
 It also checks that clock recovery preserves WFE, deep-sleep and RUN holds,
 and exercises the default behavior with a zero rate and the existing NMI input.
 
+## Cortex-M wake delay
+
+From the EmbedRunner product checkout, run:
+
+```sh
+cargo bootstrap dev-env bash -c 'python3 "$EMRUN_QEMU_TESTS/cortex-m-sleep-wake/check.py"'
+```
+
+A Cortex-M33 guest measures the selected virtual wake delay using SysTick.
+The regression covers WFI, WFE, SLEEPONEXIT, waits skipped by an already
+pending wake, and migration after the wake interrupt has been cleared.
+
 ## WFI instruction-accounting regression
 
 `icount-wfi-regression.py` is a local integration check for DGL-92. It needs the

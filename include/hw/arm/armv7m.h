@@ -50,6 +50,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(ARMv7MState, ARMV7M)
  *   reset when high, or clear them on a falling edge. Defaults low.
  * + Named GPIO input sleep-report-enable: enable the sleeping output.
  *   Defaults low and retains its input level across CPU resets.
+ * + Named GPIO input sleep-wake-fast: select the alternate wake delay.
+ *   Defaults low and retains its input level across CPU resets.
  * + Named GPIO output sleeping: high while reporting is enabled and a guest
  *   WFI, WFE or SLEEPONEXIT wait is active.
  * + Property "cpu-type": CPU type to instantiate
@@ -89,6 +91,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(ARMv7MState, ARMV7M)
  *   wakeup and pulse the "wake-irq-qualified" output, as can "event".
  * + Properties "dwt-comparators", "fpb-code-comparators" and
  *   "fpb-literal-comparators": optional guest debug resources (default 0).
+ * + Properties "sleep-wake-delay-ns" and "sleep-wake-fast-delay-ns": delay
+ *   leaving an architectural wait after a wake interrupt or event, expressed
+ *   in virtual nanoseconds. Both default to zero.
  * + Property "stop-on-no-cpu-clock": freeze execution while cpuclk is zero
  *   (default false). Nonzero clock rates do not set the instruction rate.
  * + Clock input "refclk" is the external reference clock for the systick timers
@@ -138,6 +143,12 @@ struct ARMv7MState {
     bool sleep_report_enabled;
     bool sleep_report_level;
 
+    /* Local wake delay for waits handled without a deep-sleep controller. */
+    QEMUTimer *sleep_wake_timer;
+    uint8_t sleep_wake_state;
+    uint8_t sleep_wake_halt_reason;
+    bool sleep_wake_fast;
+
     /* Optional sleep-controller handoff. */
     qemu_irq deep_wfi;
     qemu_irq deep_wfe;
@@ -161,6 +172,8 @@ struct ARMv7MState {
     uint32_t mpu_s_regions;
     uint32_t cpuid_revision;
     uint32_t systick_calib;
+    uint32_t sleep_wake_delay_ns;
+    uint32_t sleep_wake_fast_delay_ns;
     bool enable_bitband;
     bool enable_sleep_signals;
     bool erratum_563915;

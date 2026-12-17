@@ -243,6 +243,12 @@ typedef enum {
     HALT_ERRATUM_463764
 } ARMHaltReason;
 
+typedef enum {
+    M_SLEEP_WAKE_IDLE = 0,
+    M_SLEEP_WAKE_PENDING,
+    M_SLEEP_WAKE_READY,
+} ARMSleepWakeState;
+
 typedef struct CPUArchState {
     /* Regs for current mode.  */
     uint32_t regs[16];
@@ -1071,7 +1077,9 @@ struct ArchCPU {
     bool *m_sleep_held;
     bool *m_sleep_released;
 
-    /* Set only while a board requests architectural sleep reports. */
+    /* Optional M-profile wake delay and architectural sleep reports. */
+    void (*m_sleep_wake)(void *opaque);
+    uint8_t *m_sleep_wake_state;
     void (*m_sleep_notify)(void *opaque, bool defer);
 
     /* [QEMU_]KVM_ARM_TARGET_* constant for this CPU, or
@@ -1282,6 +1290,13 @@ static inline void arm_m_sleep_notify(ARMCPU *cpu, bool defer)
 
     if (notify) {
         notify(cpu->m_sleep_opaque, defer);
+    }
+}
+
+static inline void arm_m_sleep_wake(ARMCPU *cpu)
+{
+    if (cpu->m_sleep_wake) {
+        cpu->m_sleep_wake(cpu->m_sleep_opaque);
     }
 }
 
