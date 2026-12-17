@@ -71,6 +71,9 @@ struct NVICState {
     /* Level-sensitive register write protections supplied by the SoC. */
     bool register_locks[NVIC_LOCK_COUNT];
 
+    /* SoftFloat flags filtered by the external FP exception mask inputs. */
+    uint32_t fp_exception_blocked;
+
     /* v8M NVIC_ITNS state (stored as a bool per bit) */
     bool itns[NVIC_MAX_VECTORS];
 

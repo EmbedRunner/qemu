@@ -453,6 +453,7 @@ typedef struct float_status {
 
     /* Optional notification of exceptions raised by an operation. */
     FloatExceptionFlags exception_notify_mask;
+    const uint32_t *exception_notify_blocked;
     void (*exception_notify)(void *opaque, FloatExceptionFlags flags);
     void *exception_opaque;
 } float_status;

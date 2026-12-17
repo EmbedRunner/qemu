@@ -95,7 +95,19 @@ typedef enum {
 
 #include "fpu/softfloat-types.h"
 #include "fpu/softfloat-helpers.h"
+#include "qemu/atomic.h"
 #include "qemu/int128.h"
+
+static inline FloatExceptionFlags
+float_exception_notify_mask(const float_status *status)
+{
+    FloatExceptionFlags mask = status->exception_notify_mask;
+
+    if (status->exception_notify_blocked) {
+        mask &= ~qatomic_read(status->exception_notify_blocked);
+    }
+    return mask;
+}
 
 /*----------------------------------------------------------------------------
 | Routine to raise any or all of the software IEC/IEEE floating-point
@@ -105,7 +117,7 @@ static inline void float_raise(FloatExceptionFlags flags, float_status *status)
 {
     status->float_exception_flags |= flags;
     if (unlikely(flags && status->exception_notify)) {
-        flags &= status->exception_notify_mask;
+        flags &= float_exception_notify_mask(status);
         if (flags) {
             status->exception_notify(status->exception_opaque, flags);
         }

@@ -559,6 +559,16 @@ static void armv7m_register_lock(void *opaque, int n, int level)
     *locked = level != 0;
 }
 
+static void armv7m_fp_exception_mask(void *opaque, int n, int level)
+{
+    ARMv7MState *s = opaque;
+    uint32_t mask = arm_m_fp_output_flags[n];
+    uint32_t blocked = qatomic_read(&s->nvic.fp_exception_blocked);
+
+    qatomic_set(&s->nvic.fp_exception_blocked,
+                level ? blocked | mask : blocked & ~mask);
+}
+
 static void armv7m_init_v8m_control(ARMv7MState *s)
 {
     DeviceState *dev = DEVICE(s);
@@ -579,8 +589,9 @@ static void armv7m_init_v8m_control(ARMv7MState *s)
                                           &s->nvic.register_locks[i],
                                           locks[i], 1);
     }
-    QEMU_BUILD_BUG_ON(ARRAY_SIZE(exceptions) !=
-                      ARRAY_SIZE(s->cpu->m_fp_exceptions));
+    QEMU_BUILD_BUG_ON(ARRAY_SIZE(exceptions) != ARM_M_NUM_FP_EXCEPTIONS);
+    qdev_init_gpio_in_named(dev, armv7m_fp_exception_mask,
+                           "fp-exception-mask", ARM_M_NUM_FP_EXCEPTIONS);
     for (size_t i = 0; i < ARRAY_SIZE(exceptions); i++) {
         qdev_init_gpio_out_named(dev, &s->cpu->m_fp_exceptions[i],
                                 exceptions[i], 1);

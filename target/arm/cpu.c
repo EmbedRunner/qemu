@@ -368,19 +368,22 @@ static void arm_init_fp_status(float_status *s)
     /* We want 0 for all other settings. */
 }
 
+#ifndef CONFIG_USER_ONLY
+const FloatExceptionFlags arm_m_fp_output_flags[ARM_M_NUM_FP_EXCEPTIONS] = {
+    float_flag_invalid,
+    float_flag_divbyzero,
+    float_flag_overflow,
+    float_flag_underflow | float_flag_output_denormal_flushed,
+    float_flag_inexact,
+    float_flag_input_denormal_flushed,
+};
+#endif
+
 #if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY)
 static void arm_m_fp_exception(void *opaque, FloatExceptionFlags flags)
 {
     ARMCPU *cpu = opaque;
     CPUState *cs = CPU(cpu);
-    const FloatExceptionFlags outputs[] = {
-        float_flag_invalid,
-        float_flag_divbyzero,
-        float_flag_overflow,
-        float_flag_underflow | float_flag_output_denormal_flushed,
-        float_flag_inexact,
-        float_flag_input_denormal_flushed,
-    };
     bool need_bql = !bql_locked();
     bool can_do_io = cs->neg.can_do_io;
 
@@ -393,8 +396,9 @@ static void arm_m_fp_exception(void *opaque, FloatExceptionFlags flags)
      * boundary. Permit that clock read for the notification only.
      */
     cs->neg.can_do_io = true;
-    for (size_t i = 0; i < ARRAY_SIZE(outputs); i++) {
-        if (flags & outputs[i]) {
+    flags &= ~qatomic_read(&cpu->env.nvic->fp_exception_blocked);
+    for (size_t i = 0; i < ARRAY_SIZE(arm_m_fp_output_flags); i++) {
+        if (flags & arm_m_fp_output_flags[i]) {
             qemu_irq_pulse(cpu->m_fp_exceptions[i]);
         }
     }
@@ -407,26 +411,28 @@ static void arm_m_fp_exception(void *opaque, FloatExceptionFlags flags)
 static void arm_m_fp_init(ARMCPU *cpu)
 {
     CPUARMState *env = &cpu->env;
-    const FloatExceptionFlags mask =
-        float_flag_invalid | float_flag_divbyzero | float_flag_overflow |
-        float_flag_underflow | float_flag_output_denormal_flushed |
-        float_flag_inexact | float_flag_input_denormal_flushed;
+    FloatExceptionFlags mask = 0;
     const int statuses[] = { FPST_A32, FPST_A32_F16 };
 
     for (size_t i = 0; i < ARRAY_SIZE(cpu->m_fp_exceptions); i++) {
         if (qemu_irq_is_connected(cpu->m_fp_exceptions[i])) {
-            for (size_t j = 0; j < ARRAY_SIZE(statuses); j++) {
-                float_status *s = &env->vfp.fp_status[statuses[j]];
-                s->exception_notify = arm_m_fp_exception;
-                s->exception_opaque = cpu;
-                s->exception_notify_mask = mask;
-            }
-            /* Arm's half-precision flush-to-zero does not raise IDC. */
-            env->vfp.fp_status[FPST_A32_F16].exception_notify_mask &=
-                ~float_flag_input_denormal_flushed;
-            break;
+            mask |= arm_m_fp_output_flags[i];
         }
     }
+    if (!mask) {
+        return;
+    }
+    for (size_t j = 0; j < ARRAY_SIZE(statuses); j++) {
+        float_status *s = &env->vfp.fp_status[statuses[j]];
+
+        s->exception_notify = arm_m_fp_exception;
+        s->exception_opaque = cpu;
+        s->exception_notify_mask = mask;
+        s->exception_notify_blocked = &env->nvic->fp_exception_blocked;
+    }
+    /* Arm's half-precision flush-to-zero does not raise IDC. */
+    env->vfp.fp_status[FPST_A32_F16].exception_notify_mask &=
+        ~float_flag_input_denormal_flushed;
 }
 #endif
 

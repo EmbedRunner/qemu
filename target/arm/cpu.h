@@ -944,6 +944,9 @@ typedef struct {
  *
  * An ARM CPU core.
  */
+#define ARM_M_NUM_FP_EXCEPTIONS 6
+extern const FloatExceptionFlags arm_m_fp_output_flags[ARM_M_NUM_FP_EXCEPTIONS];
+
 struct ArchCPU {
     CPUState parent_obj;
 
@@ -1062,7 +1065,7 @@ struct ArchCPU {
     qemu_irq m_txev;
 
     /* Optional M-profile floating-point exception outputs, in FPSCR order. */
-    qemu_irq m_fp_exceptions[6];
+    qemu_irq m_fp_exceptions[ARM_M_NUM_FP_EXCEPTIONS];
 
     /* Optional M-profile debug resources exposed to guest firmware. */
     DglCoreSightState *m_debug;

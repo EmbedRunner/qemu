@@ -2786,6 +2786,7 @@ static int nvic_pre_load(void *opaque)
     NVICState *s = opaque;
 
     memset(s->register_locks, 0, sizeof(s->register_locks));
+    s->fp_exception_blocked = 0;
     return 0;
 }
 
@@ -2812,6 +2813,24 @@ static const VMStateDescription vmstate_nvic_register_locks = {
     }
 };
 
+static bool nvic_fp_exception_mask_needed(void *opaque)
+{
+    NVICState *s = opaque;
+
+    return s->fp_exception_blocked != 0;
+}
+
+static const VMStateDescription vmstate_nvic_fp_exception_mask = {
+    .name = "armv7m_nvic/fp-exception-mask",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = nvic_fp_exception_mask_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(fp_exception_blocked, NVICState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_nvic = {
     .name = "armv7m_nvic",
     .version_id = 4,
@@ -2828,6 +2847,7 @@ static const VMStateDescription vmstate_nvic = {
         &vmstate_nvic_security,
         &vmstate_nvic_lockup_report,
         &vmstate_nvic_register_locks,
+        &vmstate_nvic_fp_exception_mask,
         NULL
     }
 };

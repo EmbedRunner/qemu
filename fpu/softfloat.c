@@ -237,9 +237,10 @@ static inline bool can_use_fpu(const float_status *s)
      * Hardfloat can skip recomputing inexact once the cumulative bit is set.
      * An exception observer also needs to see each subsequent occurrence.
      */
-    return likely(!s->exception_notify &&
-                  s->float_exception_flags & float_flag_inexact &&
-                  get_float_rounding_mode(s) == float_round_nearest_even);
+    return likely(s->float_exception_flags & float_flag_inexact &&
+                  get_float_rounding_mode(s) == float_round_nearest_even &&
+                  !(s->exception_notify &&
+                    (float_exception_notify_mask(s) & float_flag_inexact)));
 }
 
 /*
