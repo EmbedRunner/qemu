@@ -1840,6 +1840,8 @@ static void memory_region_finalize(Object *obj)
 {
     MemoryRegion *mr = MEMORY_REGION(obj);
 
+    g_free(mr->rom_device_read_watch);
+
     /*
      * Each memory region (that can be freed) must have an owner, and it
      * always has the same lifecycle of its owner.  It means when reaching
@@ -2429,6 +2431,49 @@ void memory_region_rom_device_set_romd(MemoryRegion *mr, bool romd_mode)
         memory_region_update_pending |= mr->enabled;
         memory_region_transaction_commit();
     }
+}
+
+typedef struct RomDeviceReadWatch {
+    struct rcu_head rcu;
+    hwaddr start;
+    hwaddr size;
+} RomDeviceReadWatch;
+
+bool memory_region_rom_device_watches_page(const MemoryRegion *mr,
+                                           hwaddr start, hwaddr size)
+{
+    const RomDeviceReadWatch *watch = qatomic_rcu_read(&mr->rom_device_read_watch);
+
+    return watch && start < watch->start + watch->size &&
+           watch->start < start + size;
+}
+
+bool memory_region_rom_device_set_read_watch(MemoryRegion *mr, hwaddr start,
+                                             hwaddr size)
+{
+    RomDeviceReadWatch *old = mr->rom_device_read_watch;
+    RomDeviceReadWatch *watch = NULL;
+
+    assert(bql_locked());
+    assert(memory_region_is_rom_device_view(mr));
+    if (old ? old->start == start && old->size == size : !size) {
+        return false;
+    }
+    if (size) {
+        watch = g_new(RomDeviceReadWatch, 1);
+        watch->start = start;
+        watch->size = size;
+    }
+
+    /* Refresh TCG translations, including those of aliases in other spaces. */
+    memory_region_transaction_begin();
+    qatomic_rcu_set(&mr->rom_device_read_watch, watch);
+    memory_region_update_pending = true;
+    memory_region_transaction_commit();
+    if (old) {
+        g_free_rcu(old, rcu);
+    }
+    return true;
 }
 
 void memory_region_rom_device_set_read_control(MemoryRegion *mr, bool stalled,

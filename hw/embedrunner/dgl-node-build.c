@@ -288,6 +288,7 @@ static void dgl_build_memories(DglNodeMachineState *s, MachineState *machine, QD
             r->id = dgl_desc_u32(m, "write_region", path);
             r->base = base;
             r->offset = offset;
+            r->memory = mem;
             r->fault_on_error = true;
             memory_region_init_rom_device_view(&r->mr, ram, &dgl_proxy_ops,
                                                r, name);

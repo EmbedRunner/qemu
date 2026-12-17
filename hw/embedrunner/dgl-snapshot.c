@@ -38,7 +38,7 @@
 #include "dgl-node.h"
 
 /* Format of the "bridge" field; bump on any change. */
-#define DGL_SNAPSHOT_VERSION 6
+#define DGL_SNAPSHOT_VERSION 7
 
 /* Longest output key accepted on load ("path#gpio#line"). */
 #define DGL_SNAPSHOT_MAX_KEY 4096
@@ -106,6 +106,72 @@ static void dgl_save_busy_memories(DglNodeMachineState *s, QEMUFile *f)
     }
 }
 
+static uint32_t dgl_watch_count(DglNodeMachineState *s)
+{
+    GHashTableIter it;
+    gpointer value;
+    uint32_t count = 0;
+
+    g_hash_table_iter_init(&it, s->memories);
+    while (g_hash_table_iter_next(&it, NULL, &value)) {
+        const DglMemory *mem = value;
+        count += mem->watch_mask != 0;
+    }
+    return count;
+}
+
+static void dgl_save_watches(DglNodeMachineState *s, QEMUFile *f, uint32_t count)
+{
+    g_autoptr(GList) keys = g_hash_table_get_keys(s->memories);
+
+    qemu_put_be32(f, count);
+    keys = g_list_sort_with_data(keys, dgl_cmp_str, NULL);
+    for (GList *l = keys; l; l = l->next) {
+        const DglMemory *mem = g_hash_table_lookup(s->memories, l->data);
+
+        if (mem->watch_mask) {
+            qemu_put_be64(f, mem->base);
+            qemu_put_be64(f, mem->watch_start);
+            qemu_put_be32(f, mem->watch_mask);
+            qemu_put_be32(f, mem->watch_shift);
+        }
+    }
+}
+
+static bool dgl_load_watches(DglNodeMachineState *s, QEMUFile *f, uint32_t count,
+                             Error **errp)
+{
+    GHashTableIter it;
+    gpointer value;
+
+    if (count > g_hash_table_size(s->memories)) {
+        error_setg(errp, "dgl-node: snapshot lists too many memory watches");
+        return false;
+    }
+
+    g_hash_table_iter_init(&it, s->memories);
+    while (g_hash_table_iter_next(&it, NULL, &value)) {
+        DglMemory *mem = value;
+        if (mem->watch_mask) {
+            dgl_memory_set_watch(mem, 0, 0, 0);
+        }
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        uint64_t base = qemu_get_be64(f);
+        uint64_t start = qemu_get_be64(f);
+        uint32_t mask = qemu_get_be32(f);
+        uint32_t shift = qemu_get_be32(f);
+        DglMemory *mem = dgl_managed_memory_at(s, base);
+
+        if (!mem || mem->watch_mask || !mask ||
+            !dgl_memory_set_watch(mem, start, mask, shift)) {
+            error_setg(errp, "dgl-node: invalid memory watch in snapshot");
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool dgl_load_busy_memories(DglNodeMachineState *s, QEMUFile *f,
                                    Error **errp)
 {
@@ -151,8 +217,11 @@ static bool dgl_state_save(QEMUFile *f, void *pv, size_t size, const VMStateFiel
     GList *keys = g_list_sort_with_data(g_hash_table_get_keys(s->outputs),
                                         dgl_cmp_str, NULL);
 
-    /* Keep the pre-overlay stream unchanged for ordinary machines. */
-    qemu_put_be32(f, s->ram_overlays ? DGL_SNAPSHOT_VERSION : 5);
+    uint32_t watches = dgl_watch_count(s);
+    uint32_t overlays = s->ram_overlays ? s->ram_overlays->len : 0;
+    uint32_t version = watches ? 7 : s->ram_overlays ? 6 : 5;
+
+    qemu_put_be32(f, version);
     qemu_put_byte(f, s->granted);
     qemu_put_byte(f, s->grant_pending);
     qemu_put_byte(f, s->run_held);
@@ -183,13 +252,16 @@ static bool dgl_state_save(QEMUFile *f, void *pv, size_t size, const VMStateFiel
         qemu_put_be64(f, s->read_blocked_memory ? s->read_blocked_memory->base :
                       UINT64_MAX);
     }
-    if (s->ram_overlays) {
-        qemu_put_be32(f, s->ram_overlays->len);
-        for (unsigned i = 0; i < s->ram_overlays->len; i++) {
+    if (version >= 6) {
+        qemu_put_be32(f, overlays);
+        for (unsigned i = 0; i < overlays; i++) {
             MemoryRegion *mr = g_ptr_array_index(s->ram_overlays, i);
 
             qemu_put_byte(f, mr->enabled);
         }
+    }
+    if (version >= 7) {
+        dgl_save_watches(s, f, watches);
     }
     return true;
 }
@@ -291,6 +363,9 @@ static bool dgl_state_load(QEMUFile *f, void *pv, size_t size, const VMStateFiel
         }
         memory_region_set_enabled(g_ptr_array_index(s->ram_overlays, i),
                                   enabled);
+    }
+    if (!dgl_load_watches(s, f, version >= 7 ? qemu_get_be32(f) : 0, errp)) {
+        return false;
     }
     if (qemu_file_get_error(f)) {
         error_setg(errp, "dgl-node: cannot read the bridge state");

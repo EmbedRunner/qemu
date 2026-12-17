@@ -1065,6 +1065,11 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
 
     is_ram = memory_region_is_ram(section->mr);
     is_romd = memory_region_is_romd(section->mr);
+    if (is_romd &&
+        unlikely(memory_region_rom_device_watches_page(section->mr, xlat,
+                                                        TARGET_PAGE_SIZE))) {
+        is_romd = false;
+    }
 
     if (is_ram || is_romd) {
         /* RAM and ROMD both have associated host memory. */
@@ -1930,21 +1935,29 @@ static void *atomic_mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
  * Load @size bytes from @addr, which is memory-mapped i/o.
  * The bytes are concatenated in big-endian order with @ret_be.
  */
+static G_NORETURN void stall_rom_device(CPUState *cpu, MemoryRegion *mr,
+                                         uintptr_t ra)
+{
+    /*
+     * The CPU becomes idle so the virtual timer can run. Translation uses
+     * ra == 0 and has not advanced the guest PC.
+     */
+    qatomic_set(&cpu->memory_stall, mr);
+    cpu->exception_index = EXCP_HALTED;
+    cpu_loop_exit_restore(cpu, ra);
+}
+
 static uint64_t int_ld_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
                                 uint64_t ret_be, vaddr addr, int size,
                                 int mmu_idx, MMUAccessType type, uintptr_t ra,
                                 MemoryRegion *mr, hwaddr mr_offset)
 {
+    MemTxAttrs attrs = full->attrs;
+
     if (unlikely(mr->rom_device_read_stalled && !mr->rom_device_read_denied)) {
-        /*
-         * Retry this instruction once the device releases the read. The
-         * CPU is idle meanwhile, so the virtual device timer keeps running.
-         * Instruction translation uses ra == 0 and has not advanced the PC.
-         */
-        qatomic_set(&cpu->memory_stall, mr);
-        cpu->exception_index = EXCP_HALTED;
-        cpu_loop_exit_restore(cpu, ra);
+        stall_rom_device(cpu, mr, ra);
     }
+    attrs.cpu_can_retry = memory_region_is_rom_device_view(mr);
     do {
         MemOp this_mop;
         unsigned this_size;
@@ -1961,7 +1974,10 @@ static uint64_t int_ld_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
             r = MEMTX_ERROR;
         } else {
             r = memory_region_dispatch_read(mr, mr_offset, &val,
-                                            this_mop, full->attrs);
+                                            this_mop, attrs);
+            if (unlikely(r == MEMTX_RETRY && mr->rom_device_read_stalled)) {
+                stall_rom_device(cpu, mr, ra);
+            }
         }
         dgl_trace_cpu_mmio(full->phys_addr | (addr & ~TARGET_PAGE_MASK),
                            addr, cpu->cpu_index, val, this_mop, false, r);
@@ -2466,6 +2482,9 @@ static uint64_t int_st_mmio_leN(CPUState *cpu, CPUTLBEntryFull *full,
                                 int mmu_idx, uintptr_t ra,
                                 MemoryRegion *mr, hwaddr mr_offset)
 {
+    MemTxAttrs attrs = full->attrs;
+
+    attrs.cpu_can_retry = memory_region_is_rom_device_view(mr);
     do {
         MemOp this_mop;
         unsigned this_size;
@@ -2477,7 +2496,10 @@ static uint64_t int_st_mmio_leN(CPUState *cpu, CPUTLBEntryFull *full,
         this_mop |= MO_LE;
 
         r = memory_region_dispatch_write(mr, mr_offset, val_le,
-                                         this_mop, full->attrs);
+                                         this_mop, attrs);
+        if (unlikely(r == MEMTX_RETRY && mr->rom_device_read_stalled)) {
+            stall_rom_device(cpu, mr, ra);
+        }
         dgl_trace_cpu_mmio(full->phys_addr | (addr & ~TARGET_PAGE_MASK),
                            addr, cpu->cpu_index, val_le, this_mop, true, r);
         if (unlikely(r != MEMTX_OK)) {

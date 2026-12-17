@@ -570,6 +570,7 @@ struct MemoryRegion {
     bool nonvolatile;
     bool rom_device;
     bool rom_device_view;
+    struct RomDeviceReadWatch *rom_device_read_watch; /* RCU */
     bool rom_device_read_stalled;
     bool rom_device_read_denied;
     bool flush_coalesced_mmio;
@@ -1989,6 +1990,17 @@ void memory_region_rom_device_set_romd(MemoryRegion *mr, bool romd_mode);
  */
 void memory_region_rom_device_set_read_control(MemoryRegion *mr, bool stalled,
                                                bool denied);
+
+/*
+ * Send TCG reads and fetches in this part of a ROM device view to the device.
+ * The caller invalidates TBs when a new range is installed. BQL held.
+ */
+bool memory_region_rom_device_set_read_watch(MemoryRegion *mr, hwaddr start,
+                                             hwaddr size);
+
+/* Whether a TCG page overlaps the slow read range. RCU read lock held. */
+bool memory_region_rom_device_watches_page(const MemoryRegion *mr,
+                                           hwaddr start, hwaddr size);
 
 /**
  * memory_region_set_coalescing: Enable memory coalescing for the region.

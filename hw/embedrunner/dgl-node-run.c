@@ -4,6 +4,7 @@
 #include "qemu/bswap.h"
 #include "qemu/error-report.h"
 #include "qemu/main-loop.h"
+#include "qemu/host-utils.h"
 #include "qemu/rcu.h"
 #include "system/tcg.h"
 #include "exec/tb-flush.h"
@@ -106,6 +107,9 @@ static MemTxResult dgl_proxy_access(DglProxyRegion *r, hwaddr offset,
      * Wider reads used to fail during address validation. Preserve that
      * fault if the addressed model cannot serve the full register pair.
      */
+    if (unlikely(rc == DGL_ERR_RETRY)) {
+        return MEMTX_RETRY;
+    }
     if (size == 8 && rc == DGL_ERR_BUS) {
         return MEMTX_DECODE_ERROR;
     }
@@ -120,16 +124,47 @@ static MemTxResult dgl_proxy_access(DglProxyRegion *r, hwaddr offset,
     return MEMTX_OK;
 }
 
+/*
+ * Find the first watched byte of this load. QEMU offsets are within the
+ * arena-backed ROM view, so canonical and alias addresses share wordlines.
+ */
+static bool dgl_watch_hit(DglProxyRegion *r, hwaddr offset, unsigned size,
+                          uint64_t *trigger_offset)
+{
+    DglMemory *mem = r->memory;
+    uint64_t addr = mem->base + (offset - r->offset);
+    uint64_t first = MAX(addr, mem->watch_start);
+    uint64_t last = addr + size - 1;
+
+    if (!mem->watch_mask || last < first) {
+        return false;
+    }
+
+    uint64_t first_block = (first - mem->watch_start) >> mem->watch_shift;
+    uint64_t last_block = (last - mem->watch_start) >> mem->watch_shift;
+
+    if (first_block >= 32) {
+        return false;
+    }
+
+    uint32_t mask = mem->watch_mask & (~UINT32_C(0) << first_block);
+    if (!mask || ctz32(mask) > last_block) {
+        return false;
+    }
+
+    uint64_t block_start = mem->watch_start +
+                           ((uint64_t)ctz32(mask) << mem->watch_shift);
+    *trigger_offset = MAX(first, block_start) - mem->base;
+    return true;
+}
+
 static MemTxResult dgl_proxy_read(void *opaque, hwaddr offset, uint64_t *value,
                                   unsigned size, MemTxAttrs attrs)
 {
     DglProxyRegion *r = opaque;
 
-    if (memory_region_is_rom_device_view(&r->mr)) {
-        /*
-         * Host accesses and a TLB entry being refreshed after release can
-         * still reach the callback. CPU loads are gated in the TCG path.
-         */
+    if (r->memory) {
+        uint64_t trigger_offset;
         const uint8_t *backing = memory_region_get_ram_ptr(&r->mr);
 
         if (r->mr.rom_device_read_denied && !attrs.debug &&
@@ -140,6 +175,21 @@ static MemTxResult dgl_proxy_read(void *opaque, hwaddr offset, uint64_t *value,
              */
             *value = 0;
             return MEMTX_ERROR;
+        }
+        if (attrs.cpu_can_retry && !attrs.debug &&
+            dgl_watch_hit(r, offset, size, &trigger_offset)) {
+            uint64_t unused = 0;
+            MemTxResult ret = dgl_proxy_access(r, trigger_offset, &unused,
+                                               1, false);
+
+            if (ret != MEMTX_OK) {
+                *value = 0;
+                return ret;
+            }
+            if (r->mr.rom_device_read_stalled) {
+                *value = 0;
+                return MEMTX_RETRY;
+            }
         }
         *value = ldn_le_p(backing + offset, size);
         return MEMTX_OK;
@@ -159,7 +209,8 @@ static MemTxResult dgl_proxy_write(void *opaque, hwaddr offset, uint64_t value,
     if (r->external_ppb && attrs.user && !attrs.debug) {
         return MEMTX_ERROR;
     }
-    return dgl_proxy_access(r, offset - r->offset, &value, size, true);
+    MemTxResult ret = dgl_proxy_access(r, offset - r->offset, &value, size, true);
+    return ret == MEMTX_RETRY && !attrs.cpu_can_retry ? MEMTX_ERROR : ret;
 }
 
 /*
@@ -173,9 +224,14 @@ static bool dgl_proxy_accepts(void *opaque, hwaddr offset, unsigned size,
 {
     DglProxyRegion *r = opaque;
 
+    if (r->memory) {
+        return offset >= r->offset && offset - r->offset < r->memory->size &&
+               r->memory->size - (offset - r->offset) >= size &&
+               (!is_write || size <= 4);
+    }
+
     return size <= 4 ||
            (size == 8 && !is_write && r->s->num_armv7m &&
-            !memory_region_is_rom_device_view(&r->mr) &&
             offset < memory_region_size(&r->mr) &&
             memory_region_size(&r->mr) - offset >= size);
 }
@@ -777,6 +833,50 @@ void dgl_memory_set_busy(DglMemory *mem, uint64_t deadline)
     dgl_update_memory_reads(mem);
 }
 
+bool dgl_memory_set_watch(DglMemory *mem, uint64_t start, uint32_t mask,
+                          uint32_t shift)
+{
+#ifndef CONFIG_TCG
+    return false;
+#else
+    MemoryRegion *mr = &mem->writes->mr;
+    hwaddr first = 0, size = 0;
+
+    if (mask) {
+        uint64_t block;
+        uint64_t end;
+
+        if (shift > 4 || start < mem->base || (start & ((1U << shift) - 1))) {
+            return false;
+        }
+        block = start - mem->base;
+        end = (uint64_t)(32 - clz32(mask)) << shift;
+        if (block >= mem->size || end > mem->size - block) {
+            return false;
+        }
+
+        /* Keep the same slow pages as bits within the window change. */
+        hwaddr page_size = qemu_target_page_size();
+        hwaddr offset = mem->writes->offset + block;
+        hwaddr watch_end = offset + MIN(mem->size - block, UINT64_C(32) << shift);
+
+        first = QEMU_ALIGN_DOWN(offset, page_size);
+        size = QEMU_ALIGN_UP(watch_end, page_size) - first;
+    }
+
+    mem->watch_start = mask ? start : 0;
+    mem->watch_mask = mask;
+    mem->watch_shift = mask ? shift : 0;
+    if (memory_region_rom_device_set_read_watch(mr, first, size) && size) {
+        ram_addr_t first_ram = memory_region_get_ram_addr(mr) + first;
+
+        /* Cached or chained TBs on the watched pages can bypass TLB fill. */
+        tb_invalidate_phys_range(NULL, first_ram, first_ram + size - 1);
+    }
+    return true;
+#endif
+}
+
 bool dgl_set_boot_map(DglNodeMachineState *s, uint64_t vector_base,
                       bool alias_zero, uint64_t deny_base, Error **errp)
 {
@@ -915,6 +1015,17 @@ static bool dgl_apply_event(DglNodeMachineState *s, const DglEvent *ev)
         qemu_system_shutdown_request_with_code(SHUTDOWN_CAUSE_HOST_ERROR,
                                                EXIT_FAILURE);
         return false;
+    }
+    case DGL_EV_MEMORY_WATCH: {
+        DglMemory *mem = dgl_managed_memory_at(s, ev->addr);
+        if (!mem || !tcg_enabled() ||
+            !dgl_memory_set_watch(mem, ev->range_len, ev->line, ev->level)) {
+            error_report("dgl-node: invalid read watch for 0x%" PRIx64, ev->addr);
+            qemu_system_shutdown_request_with_code(SHUTDOWN_CAUSE_HOST_ERROR,
+                                                   EXIT_FAILURE);
+            return false;
+        }
+        break;
     }
     case DGL_EV_MEMORY_BUSY: {
         DglMemory *mem = dgl_managed_memory_at(s, ev->addr);

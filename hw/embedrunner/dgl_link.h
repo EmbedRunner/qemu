@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define DGL_LINK_PROTOCOL_VERSION 14
+#define DGL_LINK_PROTOCOL_VERSION 15
 
 typedef struct DglLink DglLink;
 
@@ -33,6 +33,7 @@ typedef enum DglEventKind {
     DGL_EV_UART_RX = 8,        /* line = crossing: deliver data[0..len] to its UART (v5) */
     DGL_EV_INVALIDATE_RANGE = 10, /* addr, range_len, token */
     DGL_EV_TIME_GRANT = 9,     /* time_ns: run until this virtual time (v5, lockstep) */
+    DGL_EV_MEMORY_WATCH = 14,   /* addr = memory base, range_len = start, line = mask, level = shift */
     DGL_EV_BOOT_MAP = 13,       /* addr = vectors, level = alias, range_len = denied base or UINT64_MAX */
     DGL_EV_MEMORY_BUSY = 12,    /* addr = memory base, time_ns = deadline or 0 to release (v13) */
     DGL_EV_SET_CPU_CLOCK = 11,   /* line = CPU index, clock_hz (v12) */
@@ -61,7 +62,7 @@ typedef struct DglEvent {
 /*
  * Applies one frame the core sent with a reply (DGL_EV_SET_IRQ, DGL_EV_PULSE_IRQ,
  * DGL_EV_SCHEDULE_TIMER, DGL_EV_CANCEL_TIMER, DGL_EV_PAUSE, DGL_EV_UART_RX,
- * DGL_EV_TIME_GRANT, DGL_EV_SET_CPU_CLOCK, DGL_EV_MEMORY_BUSY, DGL_EV_BOOT_MAP), in the calling thread, before the call
+ * DGL_EV_TIME_GRANT, DGL_EV_SET_CPU_CLOCK, DGL_EV_MEMORY_BUSY, DGL_EV_BOOT_MAP, DGL_EV_MEMORY_WATCH), in the calling thread, before the call
  * that received it returns
  * (protocol v3). The bridge calls these with the BQL held.
  */
@@ -72,6 +73,7 @@ typedef void (*DglApplyFn)(void *opaque, const DglEvent *ev);
 #define DGL_ERR_CLOSED -1   /* peer closed the link */
 #define DGL_ERR_INVALID -2  /* bad argument */
 #define DGL_ERR_BUS 1       /* MMIO: the core answered with a bus error */
+#define DGL_ERR_RETRY 2     /* Controlled store: retry on release */
 #define DGL_ERR_PROTOCOL -4 /* incompatible or malformed link frame */
 #define DGL_ERR_TIMEOUT -3  /* signal_out / timer_fired: ring full, event dropped */
 
@@ -103,7 +105,7 @@ uint32_t dgl_link_cpu_count(const DglLink *link);
  * The frames the access caused for this engine (IRQ changes, timers) are passed
  * to apply(opaque, ev) in order before this returns, so they take effect before
  * the vCPU resumes; with apply == NULL they are queued for dgl_link_wait_event.
- * Returns DGL_OK, DGL_ERR_BUS or a negative error.
+ * Returns DGL_OK, DGL_ERR_BUS, DGL_ERR_RETRY or a negative error.
  */
 int dgl_link_mmio(DglLink *link, uint32_t cpu, uint32_t region, uint64_t offset,
                   uint32_t size, int is_write, uint64_t time_ns, uint64_t pc, uint64_t *value,

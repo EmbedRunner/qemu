@@ -35,6 +35,9 @@ typedef struct DglMemory {
     MemoryRegion *physical;
     MemoryRegion *boot_alias;
     struct DglProxyRegion *writes;
+    uint64_t watch_start;        /* canonical guest-physical address */
+    uint32_t watch_mask;
+    uint8_t watch_shift;
     uint64_t busy_until;         /* zero unless held by the native model */
 } DglMemory;
 
@@ -120,6 +123,7 @@ typedef struct DglProxyRegion {
     uint32_t id;
     uint64_t base;
     uint64_t offset;   /* For a RAM-backed ROM device view, slice offset. */
+    DglMemory *memory; /* only for a controlled memory */
     bool fault_on_error;
     bool external_ppb;
 } DglProxyRegion;
@@ -163,6 +167,8 @@ void dgl_set_properties(Object *obj, QDict *props, const char *path);
 void dgl_node_apply(DglNodeMachineState *s, const DglEvent *ev);
 DglMemory *dgl_managed_memory_at(DglNodeMachineState *s, uint64_t base);
 void dgl_memory_set_busy(DglMemory *mem, uint64_t deadline);
+bool dgl_memory_set_watch(DglMemory *mem, uint64_t start, uint32_t mask,
+                          uint32_t shift);
 bool dgl_set_boot_map(DglNodeMachineState *s, uint64_t vector_base,
                       bool alias_zero, uint64_t deny_base, Error **errp);
 
