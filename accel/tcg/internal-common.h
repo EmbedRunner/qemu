@@ -19,6 +19,10 @@ extern int64_t max_advance;
 
 extern bool one_insn_per_tb;
 
+#ifndef CONFIG_USER_ONLY
+bool icount_read_bounds(CPUState *cpu, uint64_t *earliest, uint64_t *latest);
+#endif
+
 extern bool icount_align_option;
 
 /*

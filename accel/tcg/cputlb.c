@@ -2290,6 +2290,20 @@ static uint32_t do_ld_4(CPUState *cpu, MMULookupPageData *p, int mmu_idx,
     uint32_t ret;
 
     if (unlikely(p->flags & TLB_MMIO)) {
+        /* Only a complete scalar load after MMU and watchpoint checks.
+         * A stable reply needs no exact I/O boundary. All other reads,
+         * including counters, must still use io_prepare and precise time. */
+        MemoryRegion *mr = p->full->section->mr;
+        uint64_t earliest, latest;
+        if (!cpu->neg.can_do_io && mr->ops && mr->ops->read_stable_le32 &&
+            type == MMU_DATA_LOAD && !(p->addr & 3) &&
+            !cpu_plugin_mem_cbs_enabled(cpu) &&
+            icount_read_bounds(cpu, &earliest, &latest) &&
+            mr->ops->read_stable_le32(mr->opaque,
+                                      p->full->xlat_offset + p->addr,
+                                      p->full->attrs, earliest, latest, &ret)) {
+            return (memop & MO_BSWAP) == MO_LE ? ret : bswap32(ret);
+        }
         ret = do_ld_mmio_beN(cpu, p->full, 0, p->addr, 4, mmu_idx, type, ra);
         if ((memop & MO_BSWAP) == MO_LE) {
             ret = bswap32(ret);

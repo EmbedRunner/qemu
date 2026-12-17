@@ -349,6 +349,15 @@ struct MemoryRegionOps {
          */
         bool unaligned;
     } impl;
+
+    /*
+     * Optional aligned, side-effect-free, little-endian 32-bit read.
+     * Called by TCG under RCU without the BQL. Accept only if the
+     * access is permitted and the value is constant over the entire
+     * closed virtual-time interval. A miss takes the normal I/O path.
+     */
+    bool (*read_stable_le32)(void *opaque, hwaddr addr, MemTxAttrs attrs,
+                             uint64_t earliest, uint64_t latest, uint32_t *val);
 };
 
 typedef struct MemoryRegionClass {

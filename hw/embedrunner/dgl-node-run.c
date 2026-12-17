@@ -6,6 +6,7 @@
 #include "qemu/main-loop.h"
 #include "qemu/host-utils.h"
 #include "qemu/rcu.h"
+#include "system/trace.h"
 #include "system/tcg.h"
 #include "exec/tb-flush.h"
 #include "qemu/thread.h"
@@ -236,7 +237,28 @@ static bool dgl_proxy_accepts(void *opaque, hwaddr offset, unsigned size,
             memory_region_size(&r->mr) - offset >= size);
 }
 
+/* Pure link lookup. Never touch a controlled memory view or an
+ * external PPB, and leave all denied or observed accesses to dispatch. */
+static bool dgl_proxy_stable(void *opaque, hwaddr offset, MemTxAttrs attrs,
+                             uint64_t earliest, uint64_t latest, uint32_t *out)
+{
+    DglProxyRegion *r = opaque;
+    uint64_t value;
+
+    if (!r->s->stable_reads || r->memory || r->external_ppb ||
+        trace_event_get_state_backends(TRACE_MEMORY_REGION_OPS_READ) ||
+        trace_event_get_state_backends(TRACE_MEMORY_REGION_SUBPAGE_READ) ||
+        attrs.debug || (offset & 3) || !r->s->link ||
+        !dgl_link_try_stable_read(r->s->link, 0, r->id, offset,
+                                  earliest, latest, &value)) {
+        return false;
+    }
+    *out = value;
+    return true;
+}
+
 const MemoryRegionOps dgl_proxy_ops = {
+    .read_stable_le32 = dgl_proxy_stable,
     .read_with_attrs = dgl_proxy_read,
     .write_with_attrs = dgl_proxy_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
@@ -1149,6 +1171,7 @@ void dgl_node_open_link(DglNodeMachineState *s)
 {
     char err[256] = "";
 
+    s->stable_reads = !getenv("DGL_MMIO_TRACE");
     s->link = dgl_link_open(s->link_name, s->node_name, err, sizeof(err));
     if (!s->link) {
         error_report("dgl-node: cannot open link '%s': %s", s->link_name, err);

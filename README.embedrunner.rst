@@ -129,3 +129,12 @@ Cortex-M qualification and controlled memory (D-130 tracking rule):
   (0xe0040000 to 0xe00fffff) in each M-profile CPU container. Reject
   unprivileged loads and stores locally and retain the PPB fallback
   outside those windows. The native model owns device identification.
+* DGL-195.4.8.16 and DGL-195.4.8.17, D-100 CPU integration, protocol v16.
+  An optional little-endian 32-bit region callback can satisfy an aligned
+  data load after MMU and watchpoint checks, before an icount I/O exit.
+  Fixed icount bounds the load between committed time and the full
+  translation block debit. Both ends must fit the same stable read
+  window. The lookup never commits time. Counters, split accesses,
+  replay, instrumentation and uncertain intervals use normal dispatch.
+  The Rust model owns eligibility and expiry. The engine needs no
+  peripheral identifiers. Rebuild with the matching v16 link library.

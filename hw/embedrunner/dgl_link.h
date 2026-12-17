@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define DGL_LINK_PROTOCOL_VERSION 15
+#define DGL_LINK_PROTOCOL_VERSION 16
 
 typedef struct DglLink DglLink;
 
@@ -96,6 +96,15 @@ void dgl_link_close(DglLink *link);
 
 /* Number of vCPU sync slots the core created. */
 uint32_t dgl_link_cpu_count(const DglLink *link);
+
+/*
+ * Return 1 and store a stable aligned 32-bit MMIO value in *value if it is
+ * valid throughout the closed guest-time interval [earliest_ns, latest_ns].
+ * Return 0 on a miss, leaving *value untouched. This call does not dispatch MMIO.
+ */
+int dgl_link_try_stable_read(DglLink *link, uint32_t cpu, uint32_t region,
+                             uint64_t offset, uint64_t earliest_ns,
+                             uint64_t latest_ns, uint64_t *value);
 
 /*
  * Forward one MMIO access, made at virtual time time_ns (QEMU_CLOCK_VIRTUAL,

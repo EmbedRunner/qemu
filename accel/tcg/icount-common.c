@@ -40,6 +40,7 @@
 #include "migration/misc.h"
 #include "qemu/rcu.h"
 #include "tcg-accel-ops-icount.h"
+#include "internal-common.h"
 #include "system/cpu-timers-internal.h"
 
 /*
@@ -106,6 +107,42 @@ void icount_update(CPUState *cpu)
     icount_update_locked(cpu);
     seqlock_write_unlock(&timers_state.vm_clock_seqlock,
                          &timers_state.vm_clock_lock);
+}
+
+/*
+ * A TB prepays all its instructions. With one running CPU and fixed
+ * icount the committed time is a lower bound and the entire current
+ * debit is an upper bound. Never commit the debit here: a later I/O
+ * exit can still unwind part of this block. Read bias and count
+ * together because even fixed icount can warp during an idle period.
+ */
+bool icount_read_bounds(CPUState *cpu, uint64_t *earliest, uint64_t *latest)
+{
+    int64_t count, bias, debit;
+    unsigned shift, seq;
+
+    if (icount_enabled() != ICOUNT_PRECISE || replay_mode != REPLAY_MODE_NONE ||
+        cpu != current_cpu || !cpu->running || cpu->cpu_index != 0 ||
+        cpu->singlestep_flags || !QTAILQ_EMPTY(&cpu->watchpoints)) {
+        return false;
+    }
+    debit = icount_get_executed(cpu);
+    if (debit < 0) {
+        return false;
+    }
+    do {
+        seq = seqlock_read_begin(&timers_state.vm_clock_seqlock);
+        bias = qatomic_read(&timers_state.qemu_icount_bias);
+        count = qatomic_read(&timers_state.qemu_icount);
+        shift = qatomic_read(&timers_state.icount_time_shift);
+    } while (seqlock_read_retry(&timers_state.vm_clock_seqlock, seq));
+    if (bias < 0 || count < 0 || shift > MAX_ICOUNT_SHIFT ||
+        count > ((INT64_MAX - bias) >> shift) - debit) {
+        return false;
+    }
+    *earliest = bias + (count << shift);
+    *latest = *earliest + (debit << shift);
+    return true;
 }
 
 static int64_t icount_get_raw_locked(void)
