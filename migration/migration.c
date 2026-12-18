@@ -679,6 +679,7 @@ static void qemu_setup_incoming_migration(const char *uri, bool has_channels,
 static void process_incoming_migration_bh(void *opaque)
 {
     MigrationIncomingState *mis = opaque;
+    RunState target_state;
 
     trace_vmstate_downtime_checkpoint("dst-precopy-bh-enter");
 
@@ -694,7 +695,15 @@ static void process_incoming_migration_bh(void *opaque)
 
     dirty_bitmap_mig_before_vm_start();
 
-    if (runstate_is_live(migration_get_target_runstate())) {
+    target_state = migration_get_target_runstate();
+    if (target_state == RUN_STATE_DEBUG &&
+        object_dynamic_cast(OBJECT(current_machine),
+                            MACHINE_TYPE_NAME("dgl-node"))) {
+        /* EmbedRunner restores into a new paused engine. The source stop
+         * was caused by a host breakpoint, whose debugger state is not
+         * migrated. A transition from INMIGRATE to DEBUG is invalid. */
+        runstate_set(RUN_STATE_PAUSED);
+    } else if (runstate_is_live(target_state)) {
         if (autostart) {
             /*
              * Block activation is always delayed until VM starts, either
