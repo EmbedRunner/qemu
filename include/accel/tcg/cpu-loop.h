@@ -73,4 +73,9 @@ G_NORETURN void cpu_loop_exit_atomic(CPUState *cpu, uintptr_t host_pc);
  */
 G_NORETURN void cpu_loop_exit(CPUState *cpu);
 
+#ifndef CONFIG_USER_ONLY
+/* Retry from this instruction with I/O enabled at the end of its TB. */
+G_NORETURN void cpu_io_recompile(CPUState *cpu, uintptr_t host_pc);
+#endif
+
 #endif

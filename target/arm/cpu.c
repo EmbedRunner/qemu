@@ -1507,6 +1507,10 @@ static const Property arm_cpu_pmsav7_dregion_property =
             DEFINE_PROP_UNSIGNED_NODEFAULT("pmsav7-dregion", ARMCPU,
                                            pmsav7_dregion,
                                            qdev_prop_uint32, uint32_t);
+
+static const Property arm_cpu_sau_regions_property =
+            DEFINE_PROP_UNSIGNED_NODEFAULT("sau-regions", ARMCPU, sau_sregion,
+                                           qdev_prop_uint32, uint32_t);
 #endif
 
 static bool arm_get_pmu(Object *obj, Error **errp)
@@ -1821,6 +1825,7 @@ static void arm_cpu_post_init(Object *obj)
     }
 
     if (arm_feature(&cpu->env, ARM_FEATURE_M_SECURITY)) {
+        qdev_property_add_static(DEVICE(obj), &arm_cpu_sau_regions_property);
         object_property_add_link(obj, "idau", TYPE_IDAU_INTERFACE, &cpu->idau,
                                  qdev_prop_allow_set_link_before_realize,
                                  OBJ_PROP_LINK_STRONG);

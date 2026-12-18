@@ -1008,6 +1008,18 @@ struct ArchCPU {
     /* For v8M, pointer to the IDAU interface provided by board/SoC */
     Object *idau;
 
+    /*
+     * Optional board bus protection for M-profile CPU traffic. Called once
+     * after architectural checks on a TLB fill, or for an untabled helper
+     * access. The result is a subset of PAGE_READ/WRITE/EXEC. A split page
+     * cannot cache the returned permissions.
+     */
+    int (*m_bus_permissions)(void *opaque, hwaddr address, unsigned size,
+                             MemTxAttrs attrs, bool *split_page);
+    void (*m_bus_fault)(void *opaque, hwaddr address, unsigned size,
+                        MemTxAttrs attrs, bool write, uint64_t pc);
+    void *m_bus_opaque;
+
     /* 'compatible' string for this CPU for Linux device trees */
     const char *dtb_compatible;
 

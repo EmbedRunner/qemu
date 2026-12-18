@@ -11,6 +11,7 @@
 #include "cpu.h"
 #include "helper.h"
 #include "accel/tcg/cpu-loop.h"
+#include "exec/target_page.h"
 #include "internals.h"
 #include "cpu-features.h"
 #include "hw/intc/armv7m_nvic.h"
@@ -409,6 +410,38 @@ bool arm_cpu_tlb_fill_align(CPUState *cs, CPUTLBEntryFull *out, vaddr address,
     } else if (get_phys_addr(&cpu->env, address, access_type, memop,
                              core_to_arm_mmu_idx(&cpu->env, mmu_idx),
                              &res, fi)) {
+        if (unlikely(cpu->m_bus_permissions)) {
+            unsigned page_offset = address & (TARGET_PAGE_SIZE - 1);
+            unsigned bytes = MIN(MAX(size, 1), TARGET_PAGE_SIZE - page_offset);
+            bool split_page;
+            int permissions = cpu->m_bus_permissions(cpu->m_bus_opaque,
+                                                      res.f.phys_addr, bytes,
+                                                      res.f.attrs, &split_page);
+
+            if (!(permissions & (1 << access_type))) {
+                if (probe) {
+                    return false;
+                }
+                /*
+                 * Reporting a bus fault is synchronous I/O. If we're in the
+                 * middle of a TB, retry at its boundary before reporting.
+                 */
+                if (ra && !cs->neg.can_do_io) {
+                    cpu_io_recompile(cs, ra);
+                }
+                cpu_restore_state(cs, ra);
+                res.f.attrs.instruction = access_type == MMU_INST_FETCH;
+                cpu->m_bus_fault(cpu->m_bus_opaque, res.f.phys_addr, bytes,
+                                 res.f.attrs, access_type == MMU_DATA_STORE,
+                                 cs->cc->get_pc(cs));
+                fi->type = ARMFault_SyncExternal;
+                arm_deliver_fault(cpu, address, access_type, mmu_idx, fi);
+            }
+            res.f.prot &= permissions;
+            if (split_page) {
+                res.f.lg_page_size = 0;
+            }
+        }
         res.f.extra.arm.pte_attrs = res.cacheattrs.attrs;
         res.f.extra.arm.shareability = res.cacheattrs.shareability;
         *out = res.f;

@@ -21,14 +21,15 @@ uint32_t dgl_link_cpu_count(const DglLink *link) { return 0; }
 
 int dgl_link_try_stable_read(DglLink *link, uint32_t cpu, uint32_t region,
                              uint64_t offset, uint64_t earliest_ns,
-                             uint64_t latest_ns, uint64_t *value)
+                             uint64_t latest_ns, uint64_t *value,
+                             uint32_t attrs, uint32_t view)
 {
     return 0;
 }
 
 int dgl_link_mmio(DglLink *link, uint32_t cpu, uint32_t region, uint64_t offset,
                   uint32_t size, int is_write, uint64_t time_ns, uint64_t pc, uint64_t *value,
-                  DglApplyFn apply, void *opaque)
+                  DglApplyFn apply, void *opaque, uint32_t attrs, uint32_t view)
 {
     return DGL_ERR_CLOSED;
 }

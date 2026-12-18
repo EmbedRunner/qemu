@@ -53,6 +53,9 @@ struct IDAUInterfaceClass {
      */
     void (*check)(IDAUInterface *ii, uint32_t address, int *iregion,
                   bool *exempt, bool *ns, bool *nsc);
+
+    /* Optional: can attribution vary within the specified TLB page? */
+    bool (*subpage)(IDAUInterface *ii, uint32_t base, uint32_t size);
 };
 
 #endif

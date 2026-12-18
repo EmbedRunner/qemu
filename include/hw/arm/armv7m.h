@@ -61,6 +61,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(ARMv7MState, ARMV7M)
  *   that CPU accesses see. (The NVIC, bitbanding and other CPU-internal
  *   devices will be automatically layered on top of this view.)
  * + Property "idau": IDAU interface (forwarded to CPU object)
+ * + Property "sau-regions": number of fitted SAU regions (default 8)
  * + Property "init-svtor": secure VTOR reset value (forwarded to CPU object)
  * + Property "init-nsvtor": non-secure VTOR reset value (forwarded to CPU object)
  * + Property "vfp": enable VFP (forwarded to CPU object)
@@ -166,6 +167,7 @@ struct ARMv7MState {
     /* MemoryRegion the board provides to us (with its devices, RAM, etc) */
     MemoryRegion *board_memory;
     Object *idau;
+    uint32_t sau_regions;
     uint32_t init_svtor;
     uint32_t init_nsvtor;
     uint32_t mpu_ns_regions;

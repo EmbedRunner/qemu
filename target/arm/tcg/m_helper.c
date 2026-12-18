@@ -210,6 +210,24 @@ typedef enum StackingMode {
     STACK_LAZYFP,
 } StackingMode;
 
+/* Architectural transactions that bypass the ordinary TCG TLB. */
+static bool v7m_bus_access(ARMCPU *cpu, hwaddr addr, unsigned size,
+                           MemTxAttrs attrs, MMUAccessType type)
+{
+    bool split_page;
+
+    if (likely(!cpu->m_bus_permissions) ||
+        (cpu->m_bus_permissions(cpu->m_bus_opaque, addr, size, attrs,
+                                &split_page) & (1 << type))) {
+        return true;
+    }
+
+    attrs.instruction = type == MMU_INST_FETCH;
+    cpu->m_bus_fault(cpu->m_bus_opaque, addr, size, attrs,
+                     type == MMU_DATA_STORE, cpu->env.regs[15]);
+    return false;
+}
+
 static bool v7m_stack_write(ARMCPU *cpu, uint32_t addr, uint32_t value,
                             ARMMMUIdx mmu_idx, StackingMode mode)
 {
@@ -255,8 +273,12 @@ static bool v7m_stack_write(ARMCPU *cpu, uint32_t addr, uint32_t value,
         }
         goto pend_fault;
     }
-    address_space_stl_le(arm_addressspace(cs, res.f.attrs), res.f.phys_addr,
-                         value, res.f.attrs, &txres);
+    if (v7m_bus_access(cpu, res.f.phys_addr, 4, res.f.attrs, MMU_DATA_STORE)) {
+        address_space_stl_le(arm_addressspace(cs, res.f.attrs), res.f.phys_addr,
+                             value, res.f.attrs, &txres);
+    } else {
+        txres = MEMTX_ERROR;
+    }
     if (txres != MEMTX_OK) {
         /* BusFault trying to write the data */
         if (mode == STACK_LAZYFP) {
@@ -330,8 +352,12 @@ static bool v7m_stack_read(ARMCPU *cpu, uint32_t *dest, uint32_t addr,
         goto pend_fault;
     }
 
-    value = address_space_ldl(arm_addressspace(cs, res.f.attrs),
-                              res.f.phys_addr, res.f.attrs, &txres);
+    if (v7m_bus_access(cpu, res.f.phys_addr, 4, res.f.attrs, MMU_DATA_LOAD)) {
+        value = address_space_ldl(arm_addressspace(cs, res.f.attrs),
+                                  res.f.phys_addr, res.f.attrs, &txres);
+    } else {
+        txres = MEMTX_ERROR;
+    }
     if (txres != MEMTX_OK) {
         /* BusFault trying to read the data */
         qemu_log_mask(CPU_LOG_INT, "...BusFault with BFSR.UNSTKERR\n");
@@ -702,8 +728,12 @@ static bool arm_v7m_load_vector(ARMCPU *cpu, int exc, bool targets_secure,
         }
     }
 
-    vector_entry = address_space_ldl(arm_addressspace(cs, attrs), addr,
-                                     attrs, &result);
+    if (v7m_bus_access(cpu, addr, 4, attrs, MMU_DATA_LOAD)) {
+        vector_entry = address_space_ldl(arm_addressspace(cs, attrs), addr,
+                                         attrs, &result);
+    } else {
+        result = MEMTX_ERROR;
+    }
     if (result != MEMTX_OK) {
         /*
          * Underlying exception is BusFault: its target security state
@@ -2069,8 +2099,13 @@ static bool v7m_read_half_insn(ARMCPU *cpu, ARMMMUIdx mmu_idx, bool secure,
         qemu_log_mask(CPU_LOG_INT, "...really MemManage with CFSR.IACCVIOL\n");
         return false;
     }
-    *insn = address_space_lduw_le(arm_addressspace(cs, res.f.attrs),
-                                  res.f.phys_addr, res.f.attrs, &txres);
+    res.f.attrs.instruction = true;
+    if (v7m_bus_access(cpu, res.f.phys_addr, 2, res.f.attrs, MMU_INST_FETCH)) {
+        *insn = address_space_lduw_le(arm_addressspace(cs, res.f.attrs),
+                                      res.f.phys_addr, res.f.attrs, &txres);
+    } else {
+        txres = MEMTX_ERROR;
+    }
     if (txres != MEMTX_OK) {
         env->v7m.cfsr[M_REG_NS] |= R_V7M_CFSR_IBUSERR_MASK;
         armv7m_nvic_set_pending(env->nvic, ARMV7M_EXCP_BUS, false);
@@ -2116,8 +2151,12 @@ static bool v7m_read_sg_stack_word(ARMCPU *cpu, ARMMMUIdx mmu_idx,
         }
         return false;
     }
-    value = address_space_ldl(arm_addressspace(cs, res.f.attrs),
-                              res.f.phys_addr, res.f.attrs, &txres);
+    if (v7m_bus_access(cpu, res.f.phys_addr, 4, res.f.attrs, MMU_DATA_LOAD)) {
+        value = address_space_ldl(arm_addressspace(cs, res.f.attrs),
+                                  res.f.phys_addr, res.f.attrs, &txres);
+    } else {
+        txres = MEMTX_ERROR;
+    }
     if (txres != MEMTX_OK) {
         /* BusFault trying to read the data */
         qemu_log_mask(CPU_LOG_INT,

@@ -41,6 +41,7 @@
 #include "system/cpus.h"
 #include "system/system.h"
 #include "target/arm/arm-powerctl.h"
+#include "target/arm/cpu.h"
 #include "target/arm/multiprocessing.h"
 #include "dgl-node.h"
 
@@ -48,6 +49,148 @@
 #define DGL_DESC_FORMAT "digilator-node"
 #define DGL_DESC_VERSION 5
 #define DGL_ARENA_ALIGN (64 * KiB)
+
+#define TYPE_DGL_IDAU "dgl-idau"
+OBJECT_DECLARE_SIMPLE_TYPE(DglIDAU, DGL_IDAU)
+
+typedef struct DglIDAURange {
+    uint64_t base;
+    uint64_t end;
+    bool secure;
+    bool exempt;
+} DglIDAURange;
+
+struct DglIDAU {
+    Object parent_obj;
+    GArray *ranges;
+};
+
+static void dgl_idau_check(IDAUInterface *ii, uint32_t address, int *iregion,
+                           bool *exempt, bool *ns, bool *nsc)
+{
+    DglIDAU *idau = DGL_IDAU(ii);
+
+    *iregion = IREGION_NOTVALID;
+    *exempt = false;
+    *ns = true;
+    *nsc = false;
+    for (unsigned i = 0; i < idau->ranges->len; i++) {
+        DglIDAURange r = g_array_index(idau->ranges, DglIDAURange, i);
+
+        if (address >= r.base && address < r.end) {
+            *exempt = r.exempt;
+            if (!r.exempt) {
+                *iregion = i;
+                *ns = !r.secure;
+            }
+            break;
+        }
+    }
+}
+
+static bool dgl_idau_subpage(IDAUInterface *ii, uint32_t base, uint32_t size)
+{
+    DglIDAU *idau = DGL_IDAU(ii);
+    uint64_t end = (uint64_t)base + size;
+
+    for (unsigned i = 0; i < idau->ranges->len; i++) {
+        DglIDAURange r = g_array_index(idau->ranges, DglIDAURange, i);
+
+        if ((r.base > base && r.base < end) || (r.end > base && r.end < end)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void dgl_idau_class_init(ObjectClass *oc, const void *data)
+{
+    IDAUInterfaceClass *iic = IDAU_INTERFACE_CLASS(oc);
+
+    iic->check = dgl_idau_check;
+    iic->subpage = dgl_idau_subpage;
+}
+
+static void dgl_idau_finalize(Object *obj)
+{
+    g_array_unref(DGL_IDAU(obj)->ranges);
+}
+
+static const TypeInfo dgl_idau_type = {
+    .name = TYPE_DGL_IDAU,
+    .parent = TYPE_OBJECT,
+    .instance_size = sizeof(DglIDAU),
+    .instance_finalize = dgl_idau_finalize,
+    .class_init = dgl_idau_class_init,
+    .interfaces = (const InterfaceInfo[]) {
+        { TYPE_IDAU_INTERFACE },
+        { }
+    },
+};
+
+static void dgl_idau_register_types(void)
+{
+    type_register_static(&dgl_idau_type);
+}
+
+type_init(dgl_idau_register_types)
+
+static void dgl_build_permissions(DglNodeMachineState *s, QDict *desc)
+{
+    const QListEntry *e;
+
+    if (qdict_haskey(desc, "idau")) {
+        DglIDAU *idau = DGL_IDAU(object_new(TYPE_DGL_IDAU));
+
+        idau->ranges = g_array_new(false, false, sizeof(DglIDAURange));
+        QLIST_FOREACH_ENTRY(dgl_desc_list(desc, "idau", "description"), e) {
+            QDict *d = dgl_desc_entry(e, "idau");
+            DglIDAURange r = {
+                .base = dgl_desc_u64(d, "base", "idau"),
+                .exempt = qdict_haskey(d, "exempt") &&
+                          dgl_desc_bool(d, "exempt", "idau"),
+            };
+            uint64_t size = dgl_desc_u64(d, "size", "idau");
+
+            if (r.base > UINT32_MAX || !size ||
+                size > (UINT64_C(1) << 32) - r.base || idau->ranges->len == 256) {
+                dgl_desc_fail("idau: invalid range or more than 256 regions");
+            }
+            if (!r.exempt || qdict_haskey(d, "secure")) {
+                r.secure = dgl_desc_bool(d, "secure", "idau");
+            }
+            r.end = r.base + size;
+            for (unsigned i = 0; i < idau->ranges->len; i++) {
+                DglIDAURange other = g_array_index(idau->ranges, DglIDAURange, i);
+
+                if (r.base < other.end && other.base < r.end) {
+                    dgl_desc_fail("idau: overlapping ranges");
+                }
+            }
+            g_array_append_val(idau->ranges, r);
+        }
+        s->idau = OBJECT(idau);
+        object_property_add_child(OBJECT(s), "address-attribution", s->idau);
+        object_unref(s->idau);
+    }
+    if (qdict_haskey(desc, "memory_permissions")) {
+        QLIST_FOREACH_ENTRY(dgl_desc_list(desc, "memory_permissions",
+                                         "description"), e) {
+            QDict *d = dgl_desc_entry(e, "memory_permissions");
+            uint64_t base = dgl_desc_u64(d, "base", "memory_permissions");
+            uint64_t size = dgl_desc_u64(d, "size", "memory_permissions");
+            uint32_t rights = dgl_desc_u32(d, "rights", "memory_permissions");
+
+            if (!dgl_set_memory_permissions(s, base, size, rights)) {
+                dgl_desc_fail("memory_permissions: invalid range or rights");
+            }
+        }
+        /* An empty array also enables subsequent provider updates. */
+        if (!s->memory_permissions) {
+            dgl_set_memory_permissions(s, 0, UINT64_C(1) << 32, 0x3f);
+        }
+    }
+}
 
 /* ---- Building the node ---------------------------------------------------- */
 
@@ -434,7 +577,18 @@ static void dgl_build_armv7m(DglNodeMachineState *s, QDict *cpu)
         object_property_set_link(OBJECT(container), "memory", OBJECT(&s->armv7m_view[n]),
                                  &error_abort);
     }
+    if (s->idau) {
+        object_property_set_link(OBJECT(armv7m), "idau", s->idau, &error_fatal);
+    }
     sysbus_realize(SYS_BUS_DEVICE(container), &error_fatal);
+    if (s->idau && !container->cpu->idau) {
+        dgl_desc_fail("%s: CPU does not support IDAU attribution", path);
+    }
+    if (s->memory_permissions) {
+        container->cpu->m_bus_permissions = dgl_bus_permissions;
+        container->cpu->m_bus_fault = dgl_bus_fault;
+        container->cpu->m_bus_opaque = s;
+    }
     g_hash_table_insert(s->devices, g_strdup(path), armv7m);
     s->num_armv7m = n + 1;
 }
@@ -628,7 +782,33 @@ static void dgl_build_proxy_regions(DglNodeMachineState *s, QList *regions)
                                                     r->base, view, 0);
             }
         }
-        dgl_map_aliases(s, d, "aliases", name, &r->mr, 0, size, false);
+        if (qdict_haskey(d, "aliases")) {
+            const QListEntry *alias;
+            uint32_t view = 0;
+
+            QLIST_FOREACH_ENTRY(dgl_desc_list(d, "aliases", name), alias) {
+                DglProxyRegion *a = g_new0(DglProxyRegion, 1);
+                QNum *num = qobject_to(QNum, qlist_entry_obj(alias));
+                g_autofree char *label = g_strdup_printf("%s.alias%u", name, view);
+
+                if (!num || !qnum_get_try_uint(num, &a->base)) {
+                    dgl_desc_fail("%s: aliases must hold addresses", name);
+                }
+                if (view == UINT16_MAX) {
+                    dgl_desc_fail("%s: too many alias windows", name);
+                }
+                a->s = s;
+                a->id = r->id;
+                a->view = ++view;
+                a->fault_on_error = r->fault_on_error;
+                memory_region_init_io(&a->mr, OBJECT(s), &dgl_proxy_ops, a,
+                                      label, size);
+                memory_region_add_subregion(get_system_memory(), a->base, &a->mr);
+                if (a->base == 0) {
+                    s->zero_alias = &a->mr;
+                }
+            }
+        }
     }
 }
 
@@ -770,7 +950,11 @@ void dgl_build(DglNodeMachineState *s, MachineState *machine, QDict *desc)
     }
     dgl_build_memories(s, machine, dgl_desc_dict(desc, "arena", "description"),
                        version, &boot_base, &boot_size);
+    dgl_build_permissions(s, desc);
     m_profile = dgl_build_cpus(s, desc, version);
+    if (!m_profile && (s->idau || s->memory_permissions)) {
+        dgl_desc_fail("description: CPU bus protection requires M-profile CPUs");
+    }
     if (strcmp(boot_kind, "firmware") == 0 && !m_profile) {
         dgl_desc_fail("boot: kind \"firmware\" needs an \"%s\" CPU", TYPE_ARMV7M);
     } else if (strcmp(boot_kind, "linux") == 0 && m_profile) {

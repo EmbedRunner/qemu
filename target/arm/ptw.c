@@ -3162,6 +3162,10 @@ void v8m_security_lookup(CPUARMState *env, uint32_t address,
 
         iic->check(ii, address, &idau_region, &idau_exempt, &idau_ns,
                    &idau_nsc);
+        if (iic->subpage) {
+            sattrs->subpage = iic->subpage(ii, addr_page_base,
+                                           TARGET_PAGE_SIZE);
+        }
     }
 
     if (access_type == MMU_INST_FETCH && extract32(address, 28, 4) == 0xf) {
@@ -3331,6 +3335,13 @@ static bool get_phys_addr_pmsav8(CPUARMState *env,
      */
     if (regime_is_stage2(mmu_idx)) {
         result->s2prot = result->f.prot;
+    }
+    if (secure && sattrs.ns) {
+        /*
+         * A Secure data access may issue an NS transaction. A Secure
+         * instruction fetch cannot, so this TLB entry cannot authorize it.
+         */
+        result->f.prot &= ~PAGE_EXEC;
     }
     if (sattrs.subpage) {
         result->f.lg_page_size = 0;

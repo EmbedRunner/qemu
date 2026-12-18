@@ -68,7 +68,9 @@ typedef struct MemTxAttrs {
 
     /* TCG can suspend and retry this load, store or instruction fetch. */
     bool cpu_can_retry;
-    uint16_t _reserved2;
+    /* The bus transaction fetches an instruction rather than data. */
+    bool instruction;
+    uint8_t _reserved2;
 } MemTxAttrs;
 
 QEMU_BUILD_BUG_ON(sizeof(MemTxAttrs) > 8);

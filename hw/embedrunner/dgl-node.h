@@ -56,6 +56,9 @@ struct DglNodeMachineState {
     ARMv7MState armv7m[DGL_MAX_CPUS]; /* M profile: one container per core */
     MemoryRegion armv7m_view[DGL_MAX_CPUS]; /* cores 1..: aliases of system memory */
     unsigned num_armv7m;          /* M profile: containers built */
+    Object *idau;                 /* optional address attribution */
+    QemuMutex memory_permissions_lock;
+    GArray *memory_permissions;  /* optional CPU bus rights, by physical address */
     Object *cpus[DGL_MAX_CPUS];   /* A profile: CPU objects, first boots */
     unsigned num_cpus;
     struct arm_boot_info binfo;   /* A profile: kept for reset handlers */
@@ -122,6 +125,7 @@ typedef struct DglProxyRegion {
     DglNodeMachineState *s;
     MemoryRegion mr;
     uint32_t id;
+    uint32_t view;     /* zero for the canonical window */
     uint64_t base;
     uint64_t offset;   /* For a RAM-backed ROM device view, slice offset. */
     DglMemory *memory; /* only for a controlled memory */
@@ -168,6 +172,12 @@ void dgl_set_properties(Object *obj, QDict *props, const char *path);
 void dgl_node_apply(DglNodeMachineState *s, const DglEvent *ev);
 DglMemory *dgl_managed_memory_at(DglNodeMachineState *s, uint64_t base);
 void dgl_memory_set_busy(DglMemory *mem, uint64_t deadline);
+bool dgl_set_memory_permissions(DglNodeMachineState *s, hwaddr base, hwaddr size,
+                                uint32_t rights);
+int dgl_bus_permissions(void *opaque, hwaddr addr, unsigned size,
+                        MemTxAttrs attrs, bool *split_page);
+void dgl_bus_fault(void *opaque, hwaddr addr, unsigned size, MemTxAttrs attrs,
+                   bool write, uint64_t pc);
 bool dgl_memory_set_watch(DglMemory *mem, uint64_t start, uint32_t mask,
                           uint32_t shift);
 bool dgl_set_boot_map(DglNodeMachineState *s, uint64_t vector_base,

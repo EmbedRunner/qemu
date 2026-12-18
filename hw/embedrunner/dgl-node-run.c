@@ -9,6 +9,8 @@
 #include "system/trace.h"
 #include "system/tcg.h"
 #include "exec/tb-flush.h"
+#include "exec/cputlb.h"
+#include "exec/page-protection.h"
 #include "qemu/thread.h"
 #include "qemu/timer.h"
 #include "qemu/units.h"
@@ -95,21 +97,34 @@ static uint64_t dgl_access_pc(void)
     return UINT64_MAX;
 }
 
+static uint32_t dgl_mmio_attrs(MemTxAttrs attrs)
+{
+    return (attrs.secure ? DGL_MMIO_ATTR_SECURE : 0) |
+           (attrs.user ? DGL_MMIO_ATTR_UNPRIVILEGED : 0) |
+           (attrs.instruction ? DGL_MMIO_ATTR_FETCH : 0) |
+           ((attrs.debug || !qemu_in_vcpu_thread()) ? DGL_MMIO_ATTR_DEBUG : 0) |
+           (!attrs.unspecified ? DGL_MMIO_ATTR_VALID : 0);
+}
+
 static MemTxResult dgl_proxy_access(DglProxyRegion *r, hwaddr offset,
-                                    uint64_t *value, unsigned size, bool write)
+                                    uint64_t *value, unsigned size, bool write,
+                                    MemTxAttrs attrs)
 {
     if (!r->s->link) {
         return MEMTX_OK;
     }
     int rc = dgl_link_mmio(r->s->link, dgl_current_cpu(), r->id, offset, size,
                           write, dgl_now_ns(), dgl_access_pc(), value,
-                          dgl_apply_sync, r->s);
+                          dgl_apply_sync, r->s, dgl_mmio_attrs(attrs), r->view);
     /*
      * Wider reads used to fail during address validation. Preserve that
      * fault if the addressed model cannot serve the full register pair.
      */
     if (unlikely(rc == DGL_ERR_RETRY)) {
         return MEMTX_RETRY;
+    }
+    if (unlikely(rc == DGL_ERR_DENIED)) {
+        return MEMTX_ERROR;
     }
     if (size == 8 && rc == DGL_ERR_BUS) {
         return MEMTX_DECODE_ERROR;
@@ -181,7 +196,7 @@ static MemTxResult dgl_proxy_read(void *opaque, hwaddr offset, uint64_t *value,
             dgl_watch_hit(r, offset, size, &trigger_offset)) {
             uint64_t unused = 0;
             MemTxResult ret = dgl_proxy_access(r, trigger_offset, &unused,
-                                               1, false);
+                                               1, false, attrs);
 
             if (ret != MEMTX_OK) {
                 *value = 0;
@@ -199,7 +214,7 @@ static MemTxResult dgl_proxy_read(void *opaque, hwaddr offset, uint64_t *value,
     if (r->external_ppb && attrs.user && !attrs.debug) {
         return MEMTX_ERROR;
     }
-    return dgl_proxy_access(r, offset, value, size, false);
+    return dgl_proxy_access(r, offset, value, size, false, attrs);
 }
 
 static MemTxResult dgl_proxy_write(void *opaque, hwaddr offset, uint64_t value,
@@ -210,7 +225,8 @@ static MemTxResult dgl_proxy_write(void *opaque, hwaddr offset, uint64_t value,
     if (r->external_ppb && attrs.user && !attrs.debug) {
         return MEMTX_ERROR;
     }
-    MemTxResult ret = dgl_proxy_access(r, offset - r->offset, &value, size, true);
+    MemTxResult ret = dgl_proxy_access(r, offset - r->offset, &value, size,
+                                        true, attrs);
     return ret == MEMTX_RETRY && !attrs.cpu_can_retry ? MEMTX_ERROR : ret;
 }
 
@@ -250,7 +266,8 @@ static bool dgl_proxy_stable(void *opaque, hwaddr offset, MemTxAttrs attrs,
         trace_event_get_state_backends(TRACE_MEMORY_REGION_SUBPAGE_READ) ||
         attrs.debug || (offset & 3) || !r->s->link ||
         !dgl_link_try_stable_read(r->s->link, 0, r->id, offset,
-                                  earliest, latest, &value)) {
+                                  earliest, latest, &value,
+                                  dgl_mmio_attrs(attrs), r->view)) {
         return false;
     }
     *out = value;
@@ -994,6 +1011,155 @@ static void dgl_set_cpu_clock(DglNodeMachineState *s, uint32_t cpu, uint64_t hz)
     clock_update(s->cpu_clocks[cpu], period);
 }
 
+typedef struct DglPermissionRange {
+    hwaddr base;
+    hwaddr end;
+    uint32_t rights;
+} DglPermissionRange;
+
+#define DGL_MEMORY_ALL (DGL_MEMORY_NS_READ | DGL_MEMORY_NS_WRITE | \
+                        DGL_MEMORY_NS_EXECUTE | DGL_MEMORY_S_READ | \
+                        DGL_MEMORY_S_WRITE | DGL_MEMORY_S_EXECUTE)
+
+static void dgl_append_permissions(GArray *ranges, DglPermissionRange range)
+{
+    if (range.rights == DGL_MEMORY_ALL) {
+        return;
+    }
+    if (ranges->len) {
+        DglPermissionRange *prev = &g_array_index(ranges, DglPermissionRange,
+                                                  ranges->len - 1);
+
+        if (prev->end == range.base && prev->rights == range.rights) {
+            prev->end = range.end;
+            return;
+        }
+    }
+    g_array_append_val(ranges, range);
+}
+
+#ifdef CONFIG_TCG
+static void dgl_flush_cpu_permissions(CPUState *cpu, run_on_cpu_data data)
+{
+    tlb_flush(cpu);
+}
+#endif
+
+bool dgl_set_memory_permissions(DglNodeMachineState *s, hwaddr base, hwaddr size,
+                                uint32_t rights)
+{
+    hwaddr end;
+    GArray *next;
+
+    if (base > UINT32_MAX || !size || size > (UINT64_C(1) << 32) - base ||
+        (rights & ~DGL_MEMORY_ALL)) {
+        return false;
+    }
+    end = base + size;
+    next = g_array_new(false, false, sizeof(DglPermissionRange));
+    if (!s->memory_permissions) {
+        qemu_mutex_init(&s->memory_permissions_lock);
+        s->memory_permissions = g_array_new(false, false,
+                                             sizeof(DglPermissionRange));
+    }
+    {
+        QEMU_LOCK_GUARD(&s->memory_permissions_lock);
+        GArray *prev = s->memory_permissions;
+        bool inserted = false;
+
+        for (unsigned i = 0; i < prev->len; i++) {
+            DglPermissionRange r = g_array_index(prev, DglPermissionRange, i);
+
+            if (r.base < base) {
+                DglPermissionRange prefix = {r.base, MIN(base, r.end), r.rights};
+
+                dgl_append_permissions(next, prefix);
+            }
+            if (r.end > base && !inserted) {
+                dgl_append_permissions(next, (DglPermissionRange){base, end, rights});
+                inserted = true;
+            }
+            if (r.end > end) {
+                DglPermissionRange suffix = {MAX(end, r.base), r.end, r.rights};
+
+                dgl_append_permissions(next, suffix);
+            }
+        }
+        if (!inserted) {
+            dgl_append_permissions(next, (DglPermissionRange){base, end, rights});
+        }
+        s->memory_permissions = next;
+        g_array_unref(prev);
+    }
+
+#ifdef CONFIG_TCG
+    if (s->num_armv7m) {
+        if (dgl_valid_invalidation(s, base, size)) {
+            dgl_invalidate_live(s, base, size);
+        } else {
+            queue_tb_flush(CPU(s->armv7m[0].cpu));
+        }
+        for (unsigned i = 0; i < s->num_armv7m; i++) {
+            CPUState *cpu = CPU(s->armv7m[i].cpu);
+
+            async_run_on_cpu(cpu, dgl_flush_cpu_permissions, RUN_ON_CPU_NULL);
+            cpu_exit(cpu);
+        }
+    }
+#endif
+    return true;
+}
+
+int dgl_bus_permissions(void *opaque, hwaddr addr, unsigned size, MemTxAttrs attrs,
+                        bool *split_page)
+{
+    DglNodeMachineState *s = opaque;
+    uint32_t rights = DGL_MEMORY_ALL;
+#ifdef CONFIG_TCG
+    hwaddr page = addr & TARGET_PAGE_MASK;
+    hwaddr page_end = page + TARGET_PAGE_SIZE;
+#endif
+
+    *split_page = false;
+    QEMU_LOCK_GUARD(&s->memory_permissions_lock);
+    for (unsigned i = 0; i < s->memory_permissions->len; i++) {
+        DglPermissionRange r = g_array_index(s->memory_permissions,
+                                              DglPermissionRange, i);
+        if (r.base < addr + size && r.end > addr) {
+            rights &= r.rights;
+        }
+#ifdef CONFIG_TCG
+        if ((r.base > page && r.base < page_end) ||
+            (r.end > page && r.end < page_end)) {
+            *split_page = true;
+        }
+        if (r.base >= page_end && r.base >= addr + size) {
+            break;
+        }
+#endif
+    }
+
+    return (attrs.secure ? rights >> 3 : rights) & (PAGE_READ | PAGE_WRITE | PAGE_EXEC);
+}
+
+void dgl_bus_fault(void *opaque, hwaddr addr, unsigned size, MemTxAttrs attrs,
+                   bool write, uint64_t pc)
+{
+    DglNodeMachineState *s = opaque;
+    uint64_t value = 0;
+
+    /* A page fragment of a compound access can have a non-bus width. */
+    if (size > 8 || !is_power_of_2(size)) {
+        size = 1;
+    }
+    BQL_LOCK_GUARD();
+    if (s->link) {
+        dgl_link_mmio(s->link, dgl_current_cpu(), DGL_MMIO_REGION_MEMORY_FAULT,
+                      addr, size, write, dgl_now_ns(), pc, &value, dgl_apply_sync,
+                      s, dgl_mmio_attrs(attrs), 0);
+    }
+}
+
 static bool dgl_apply_event(DglNodeMachineState *s, const DglEvent *ev)
 {
     qemu_irq irq;
@@ -1049,6 +1215,16 @@ static bool dgl_apply_event(DglNodeMachineState *s, const DglEvent *ev)
         }
         break;
     }
+    case DGL_EV_MEMORY_PERMISSIONS:
+        if (!s->memory_permissions ||
+            !dgl_set_memory_permissions(s, ev->addr, ev->range_len, ev->line)) {
+            error_report("dgl-node: invalid memory permissions for 0x%" PRIx64,
+                         ev->addr);
+            qemu_system_shutdown_request_with_code(SHUTDOWN_CAUSE_HOST_ERROR,
+                                                   EXIT_FAILURE);
+            return false;
+        }
+        break;
     case DGL_EV_MEMORY_BUSY: {
         DglMemory *mem = dgl_managed_memory_at(s, ev->addr);
         if (!mem || !tcg_enabled()) {

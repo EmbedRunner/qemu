@@ -1965,6 +1965,7 @@ static uint64_t int_ld_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
         stall_rom_device(cpu, mr, ra);
     }
     attrs.cpu_can_retry = memory_region_is_rom_device_view(mr);
+    attrs.instruction = type == MMU_INST_FETCH;
     do {
         MemOp this_mop;
         unsigned this_size;
