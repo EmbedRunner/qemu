@@ -10,7 +10,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 
 
-def prepare(work, sdk):
+def prepare(work, sdk, regions):
     host = next(line[6:] for line in subprocess.check_output(
         ["rustc", "-vV"], text=True).splitlines() if line.startswith("host: "))
     sysroot = Path(subprocess.check_output(
@@ -21,6 +21,7 @@ def prepare(work, sdk):
     script = work / "guest.ld"
     script.write_text("ENTRY(start)\nSECTIONS { .text 0 : { *(.text*) } }\n")
     subprocess.run([cc, "--target=arm-none-eabi", "-mcpu=cortex-m33", "-mthumb",
+                    f"-DEXPECTED_SAU_REGIONS={regions}",
                     "-c", HERE / "guest.S", "-o", work / "guest.o"], check=True)
     subprocess.run([lld, "-flavor", "gnu", "-T", script, work / "guest.o",
                     "-o", work / "guest.elf"], check=True)
@@ -38,12 +39,13 @@ def prepare(work, sdk):
                     "--target-dir", work / "target"], check=True)
 
 
-def check(binary, work):
+def check(binary, work, regions):
+    fit = {} if regions is None else {"sau-regions": regions}
     node = work / "node.json"
     node.write_text(json.dumps({
         "format": "digilator-node", "version": 1, "node": "protection",
         "cpu": {"path": "cpu", "type": "armv7m", "properties": {
-            "cpu-type": "cortex-m33-arm-cpu", "num-irq": 8, "sau-regions": 3}},
+            "cpu-type": "cortex-m33-arm-cpu", "num-irq": 8, **fit}},
         "arena": {"size": 0x20000, "memories": [
             {"path": "flash", "base": 0, "offset": 0,
              "size": 0x10000, "read_only": True},
@@ -84,8 +86,9 @@ def main():
     sdk = Path(os.environ.get("EMRUN_SDK_DIR") or HERE.parents[3] / "sdk").resolve()
     with tempfile.TemporaryDirectory(dir="/tmp") as directory:
         work = Path(directory)
-        prepare(work, sdk)
-        check(binary, work)
+        for regions in (None, 3):
+            prepare(work, sdk, 8 if regions is None else regions)
+            check(binary, work, regions)
     print("PASS M33 attribution, initial and live CPU permissions, and denied MMIO alias")
 
 

@@ -31,7 +31,7 @@ start:
     movs r5, #0
     ldr r0, =0xe000edd4
     ldr r0, [r0]
-    cmp r0, #3
+    cmp r0, #EXPECTED_SAU_REGIONS
     bne fail
     ldr r0, =0xe000ed24
     ldr r1, =0xa0000              /* SHCSR.BUSFAULTENA and SECUREFAULTENA */
