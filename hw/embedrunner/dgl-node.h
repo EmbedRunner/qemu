@@ -46,6 +46,7 @@ struct DglNodeMachineState {
 
     /* Properties */
     char *desc_path;
+    bool clocked; /* immutable CPU timing policy */
     bool stable_reads; /* immutable while CPUs run */
     char *link_name;
     uint64_t proxy_base;

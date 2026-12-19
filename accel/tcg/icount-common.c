@@ -36,6 +36,10 @@
 #include "system/runstate.h"
 #include "hw/core/cpu.h"
 #include "exec/icount.h"
+#include "exec/clocked-icount.h"
+#include "accel/accel-ops.h"
+#include "accel/accel-cpu-ops.h"
+#include "qemu/host-utils.h"
 #include "exec/gdbstub.h"
 #include "migration/misc.h"
 #include "qemu/rcu.h"
@@ -160,6 +164,8 @@ static int64_t icount_get_raw_locked(void)
     /* The read is protected by the seqlock, but needs atomic to avoid UB */
     return qatomic_read(&timers_state.qemu_icount);
 }
+
+#include "clocked-icount.c.inc"
 
 static int64_t icount_get_locked(void)
 {

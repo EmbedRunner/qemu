@@ -30,6 +30,7 @@
 #include "cpregs.h"
 #include "exec/target_page.h"
 #include "exec/translator.h"
+#include "exec/clocked-icount.h"
 #include "helper.h"
 #include "helper-mve.h"
 
@@ -5396,8 +5397,69 @@ static bool trans_CLRM(DisasContext *s, arg_CLRM *a)
  * Branch, branch with link
  */
 
+/*
+ * A pure block can fold a taken direct branch into the existing debit.
+ * Never prepay past memory operations, helpers or other possible exits:
+ * I/O rewind and synchronous faults must see the ordinary instruction
+ * count. Limited translations are also the fallback at a deadline.
+ */
+#ifndef CONFIG_USER_ONLY
+static bool can_prepay_refill(DisasContext *s)
+{
+    TCGOp *op;
+
+    if ((tb_cflags(s->base.tb) & (CF_COUNT_MASK | CF_NOIRQ | CF_SINGLE_STEP)) ||
+        s->base.num_insns > CF_COUNT_MASK || s->base.plugin_enabled ||
+        s->ss_active || s->condexec_mask || s->eci) {
+        return false;
+    }
+    QTAILQ_FOREACH(op, &tcg_ctx->ops, link) {
+        if (op->opc == INDEX_op_call ||
+            (tcg_op_defs[op->opc].flags & (TCG_OPF_SIDE_EFFECTS | TCG_OPF_BB_EXIT))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+#endif
+
+/*
+ * Emit a single refill cycle on the taken path of direct Thumb branches.
+ * The normal block precharge still handles every instruction and I/O
+ * rewind. No timing code is emitted for ordinary icount. A zero remaining
+ * budget defers just the refill to the next slice, never the branch.
+ */
+static void gen_branch_refill(DisasContext *s)
+{
+#ifndef CONFIG_USER_ONLY
+    if (icount_clocked && (tb_cflags(s->base.tb) & CF_USE_ICOUNT)) {
+        ptrdiff_t off = offsetof(CPUState, neg.icount_decr.u16.low) -
+                        (ptrdiff_t)sizeof(CPUState);
+        if (can_prepay_refill(s)) {
+            s->base.prepay_refill = true;
+            return;
+        }
+        TCGv_i32 left = tcg_temp_new_i32();
+        TCGLabel *defer = gen_new_label();
+        TCGLabel *done = gen_new_label();
+
+        tcg_gen_ld16u_i32(left, tcg_env, off);
+        tcg_gen_brcondi_i32(TCG_COND_EQ, left, 0, defer);
+        tcg_gen_subi_i32(left, left, 1);
+        tcg_gen_st16_i32(left, tcg_env, off);
+        tcg_gen_br(done);
+        gen_set_label(defer);
+        tcg_gen_st8_i32(tcg_constant_i32(1),
+                        tcg_constant_ptr(&icount_refill_pending), 0);
+        gen_set_label(done);
+    }
+#endif
+}
+
 static bool trans_B(DisasContext *s, arg_i *a)
 {
+    gen_branch_refill(s);
     gen_jmp(s, jmp_diff(s, a->imm));
     return true;
 }
@@ -5413,6 +5475,7 @@ static bool trans_B_cond_thumb(DisasContext *s, arg_ci *a)
         return true;
     }
     arm_skip_unless(s, a->cond);
+    gen_branch_refill(s);
     gen_jmp(s, jmp_diff(s, a->imm));
     return true;
 }
@@ -5823,6 +5886,7 @@ static bool trans_CBZ(DisasContext *s, arg_CBZ *a)
     arm_gen_condlabel(s);
     tcg_gen_brcondi_i32(a->nz ? TCG_COND_EQ : TCG_COND_NE,
                         tmp, 0, s->condlabel.label);
+    gen_branch_refill(s);
     gen_jmp(s, jmp_diff(s, a->imm));
     return true;
 }
@@ -6957,6 +7021,16 @@ static void arm_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
     if (dc->condjmp) {
         /* "Condition failed" instruction codepath for the branch/trap insn */
         set_disas_label(dc, dc->condlabel);
+        if (dc->base.prepay_refill) {
+            /* The conditional branch fell through. Refund its refill. */
+            ptrdiff_t off = offsetof(CPUState, neg.icount_decr.u16.low) -
+                            (ptrdiff_t)sizeof(CPUState);
+            TCGv_i32 left = tcg_temp_new_i32();
+
+            tcg_gen_ld16u_i32(left, tcg_env, off);
+            tcg_gen_addi_i32(left, left, 1);
+            tcg_gen_st16_i32(left, tcg_env, off);
+        }
         gen_set_condexec(dc);
         if (unlikely(dc->ss_active)) {
             gen_update_pc(dc, curr_insn_len(dc));

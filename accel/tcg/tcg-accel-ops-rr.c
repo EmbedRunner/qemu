@@ -28,6 +28,7 @@
 #include "system/tcg.h"
 #include "system/replay.h"
 #include "exec/icount.h"
+#include "exec/clocked-icount.h"
 #include "qemu/main-loop.h"
 #include "qemu/notify.h"
 #include "qemu/guest-random.h"
@@ -188,7 +189,7 @@ static int rr_cpu_count(void)
  * elsewhere.
  */
 
-static void *rr_cpu_thread_fn(void *arg)
+static inline QEMU_ALWAYS_INLINE void *rr_run(void *arg, bool clocked)
 {
     Notifier force_rcu;
     CPUState *cpu = arg;
@@ -261,7 +262,9 @@ static void *rr_cpu_thread_fn(void *arg)
              */
             icount_handle_deadline();
 
-            cpu_budget = icount_percpu_budget(cpu_count);
+            if (!clocked) {
+                cpu_budget = icount_percpu_budget(cpu_count);
+            }
         }
 
         replay_mutex_unlock();
@@ -293,10 +296,15 @@ static void *rr_cpu_thread_fn(void *arg)
                     rr_icount_inflight = true;
                 }
                 bql_unlock();
-                if (icount_enabled()) {
-                    icount_prepare_for_run(cpu, cpu_budget);
+                if (clocked) {
+                    r = icount_clocked_prepare(cpu) ? tcg_cpu_exec(cpu)
+                                                     : EXCP_INTERRUPT;
+                } else {
+                    if (icount_enabled()) {
+                        icount_prepare_for_run(cpu, cpu_budget);
+                    }
+                    r = tcg_cpu_exec(cpu);
                 }
-                r = tcg_cpu_exec(cpu);
                 if (icount_enabled()) {
                     icount_process_data(cpu);
                 }
@@ -337,6 +345,18 @@ static void *rr_cpu_thread_fn(void *arg)
     g_assert_not_reached();
 }
 
+/* Specialize the scheduler at startup. The ordinary loop still calls
+ * the original icount routines with no additional runtime dispatch. */
+static void *rr_cpu_thread_fn(void *arg)
+{
+    return rr_run(arg, false);
+}
+
+static void *rr_clocked_thread_fn(void *arg)
+{
+    return rr_run(arg, true);
+}
+
 void rr_start_vcpu_thread(CPUState *cpu)
 {
     char thread_name[VCPU_THREAD_NAME_SIZE];
@@ -353,7 +373,7 @@ void rr_start_vcpu_thread(CPUState *cpu)
         /* share a single thread for all cpus with TCG */
         snprintf(thread_name, VCPU_THREAD_NAME_SIZE, "ALL CPUs/TCG");
         qemu_thread_create(cpu->thread, thread_name,
-                           rr_cpu_thread_fn,
+                           icount_clocked ? rr_clocked_thread_fn : rr_cpu_thread_fn,
                            cpu, QEMU_THREAD_JOINABLE);
     } else {
         /* we share the thread, dump spare data */

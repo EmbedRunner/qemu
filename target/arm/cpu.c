@@ -452,6 +452,11 @@ static void arm_cpu_reset_hold(Object *obj, ResetType type)
         acc->parent_phases.hold(obj, type);
     }
 
+#if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY)
+    if (cpu->m_coresight && cpu->m_coresight->debug_power && !env->v7m.secure) {
+        dgl_dwt_sync_security_transition(&cpu->m_coresight->dwt);
+    }
+#endif
     memset(env, 0, offsetof(CPUARMState, end_reset_fields));
 #ifndef CONFIG_USER_ONLY
     arm_m_sleep_notify(cpu, true);
@@ -810,8 +815,8 @@ static void arm_cpu_reset_hold(Object *obj, ResetType type)
 
     if (tcg_enabled()) {
 #if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY)
-        if (cpu->m_debug) {
-            dgl_coresight_reset(cpu->m_debug, previous_dfsr);
+        if (cpu->m_coresight) {
+            dgl_coresight_reset(cpu->m_coresight, previous_dfsr);
         }
 #endif
         hw_breakpoint_update_all(cpu);

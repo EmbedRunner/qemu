@@ -86,7 +86,7 @@ static TCGOp *gen_tb_start(DisasContextBase *db, uint32_t cflags)
 }
 
 static void gen_tb_end(const TranslationBlock *tb, uint32_t cflags,
-                       TCGOp *icount_start_insn, int num_insns)
+                       TCGOp *icount_start_insn, int num_insns, bool refill)
 {
     if (cflags & CF_USE_ICOUNT) {
         /*
@@ -94,11 +94,28 @@ static void gen_tb_end(const TranslationBlock *tb, uint32_t cflags,
          * the actual insn count.
          */
         tcg_set_insn_param(icount_start_insn, 2,
-                           tcgv_i32_arg(tcg_constant_i32(num_insns)));
+                           tcgv_i32_arg(tcg_constant_i32(num_insns + refill)));
     }
 
     if (tcg_ctx->exitreq_label) {
         gen_set_label(tcg_ctx->exitreq_label);
+        if (refill) {
+            /*
+             * If the instructions fit but the refill does not, the normal
+             * cpu-exec retry would select this same block. Request the
+             * bounded (non-prepaid) form on that cold exit. A shorter
+             * budget is already handled by cpu_loop_exec_tb.
+             */
+            TCGLabel *exit = gen_new_label();
+            TCGv_i32 left = tcg_temp_new_i32();
+
+            tcg_gen_ld_i32(left, tcg_env, offsetof(CPUState, neg.icount_decr.u32)
+                           - sizeof(CPUState));
+            tcg_gen_brcondi_i32(TCG_COND_NE, left, num_insns, exit);
+            tcg_gen_st_i32(tcg_constant_i32(cflags | num_insns), tcg_env,
+                           offsetof(CPUState, cflags_next_tb) - sizeof(CPUState));
+            gen_set_label(exit);
+        }
         tcg_gen_exit_tb(tb, TB_EXIT_REQUESTED);
     }
 }
@@ -139,6 +156,7 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
     db->max_insns = *max_insns;
     db->insn_start = NULL;
     db->fake_insn = false;
+    db->prepay_refill = false;
     db->host_addr[0] = host_pc;
     db->host_addr[1] = NULL;
     db->record_start = 0;
@@ -205,7 +223,7 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
 
     /* Emit code to exit the TB, as indicated by db->is_jmp.  */
     ops->tb_stop(db, cpu);
-    gen_tb_end(tb, cflags, icount_start_insn, db->num_insns);
+    gen_tb_end(tb, cflags, icount_start_insn, db->num_insns, db->prepay_refill);
 
     /*
      * Manage can_do_io for the translation block: set to false before

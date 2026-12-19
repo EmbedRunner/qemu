@@ -1,5 +1,6 @@
 /* Runtime, MMIO and event delivery. SPDX-License-Identifier: GPL-2.0-or-later */
 #include "qemu/osdep.h"
+#include "exec/clocked-icount.h"
 #include "qapi/error.h"
 #include "qemu/bswap.h"
 #include "qemu/error-report.h"
@@ -462,6 +463,9 @@ void dgl_machine_reset(MachineState *machine, ResetType type)
         for (unsigned i = 0; i < s->num_armv7m; i++) {
             CPU(s->armv7m[i].cpu)->start_powered_off = held;
         }
+    }
+    if (s->clocked) {
+        icount_clocked_reset();
     }
     qemu_devices_reset(type);
 
@@ -994,6 +998,17 @@ bool dgl_set_boot_map(DglNodeMachineState *s, uint64_t vector_base,
     return true;
 }
 
+/* Off-thread rate changes must first commit the old cycle debit on the
+ * vCPU. A synchronous work item also preserves the order of link events. */
+static void dgl_clocked_update(CPUState *cs, run_on_cpu_data data)
+{
+    uint64_t hz = data.host_ulong;
+    DglNodeMachineState *s = DGL_NODE_MACHINE(qdev_get_machine());
+
+    icount_clocked_rate(hz);
+    clock_update(s->cpu_clocks[0], CLOCK_PERIOD_FROM_HZ(hz));
+}
+
 static void dgl_set_cpu_clock(DglNodeMachineState *s, uint32_t cpu, uint64_t hz)
 {
     uint64_t period = CLOCK_PERIOD_FROM_HZ(hz);
@@ -1007,7 +1022,16 @@ static void dgl_set_cpu_clock(DglNodeMachineState *s, uint32_t cpu, uint64_t hz)
         return;
     }
 
-    /* The hardware clock only drives devices connected to this clock tree. */
+    if (s->clocked) {
+        if (hz > NANOSECONDS_PER_SECOND) {
+            dgl_desc_fail("clocked Cortex-M rate exceeds 1 GHz");
+        }
+        if (s->event_thread_started && !qemu_cpu_is_self(first_cpu)) {
+            run_on_cpu(first_cpu, dgl_clocked_update, RUN_ON_CPU_HOST_ULONG(hz));
+            return;
+        }
+        icount_clocked_rate(hz);
+    }
     clock_update(s->cpu_clocks[cpu], period);
 }
 
@@ -1347,7 +1371,9 @@ void dgl_node_open_link(DglNodeMachineState *s)
 {
     char err[256] = "";
 
-    s->stable_reads = !getenv("DGL_MMIO_TRACE");
+    /* Stable-read bounds use a fixed ns shift. Clocked CPUs need exact
+     * I/O timestamps until a cycle-aware bound is available. */
+    s->stable_reads = !s->clocked && !getenv("DGL_MMIO_TRACE");
     s->link = dgl_link_open(s->link_name, s->node_name, err, sizeof(err));
     if (!s->link) {
         error_report("dgl-node: cannot open link '%s': %s", s->link_name, err);

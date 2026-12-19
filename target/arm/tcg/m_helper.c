@@ -21,6 +21,7 @@
 #include "semihosting/common-semi.h"
 #endif
 #if !defined(CONFIG_USER_ONLY)
+#include "hw/arm/dgl_coresight.h"
 #include "hw/intc/armv7m_nvic.h"
 #endif
 #include "qemu/plugin.h"
@@ -542,6 +543,7 @@ void write_v7m_exception(CPUARMState *env, uint32_t new_exc)
 /* Switch M profile security state between NS and S */
 static void switch_v7m_security_state(CPUARMState *env, bool new_secstate)
 {
+    DglCoreSightState *coresight = env_archcpu(env)->m_coresight;
     uint32_t new_ss_msp, new_ss_psp;
 
     if (env->v7m.secure == new_secstate) {
@@ -563,6 +565,9 @@ static void switch_v7m_security_state(CPUARMState *env, bool new_secstate)
         env->v7m.other_ss_psp = env->v7m.other_sp;
     }
 
+    if (coresight && coresight->dwt.cyccnt_disable_secure) {
+        dgl_dwt_sync_security_transition(&coresight->dwt);
+    }
     env->v7m.secure = new_secstate;
 
     if (v7m_using_psp(env)) {

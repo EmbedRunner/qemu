@@ -13,12 +13,15 @@
 #include "migration/vmstate.h"
 #include "qemu/host-utils.h"
 #include "qemu/timer.h"
+#include "target/arm/cpu.h"
 
 #define DWT_CTRL                    0x00
 #define DWT_CTRL_NUMCOMP_SHIFT      28
 #define DWT_CTRL_NOTRCPKT           (1u << 27)
-#define DWT_CTRL_NOEXTTRIG           (1u << 26)
+#define DWT_CTRL_NOEXTTRIG          (1u << 26)
+#define DWT_CTRL_NOCYCCNT           (1u << 25)
 #define DWT_CTRL_NOPRFCNT           (1u << 24)
+#define DWT_CTRL_CYCDISS            (1u << 23)
 #define DWT_CTRL_CYCCNTENA          (1u << 0)
 #define DWT_CYCCNT                  0x04
 #define DWT_COMP_BASE               0x20
@@ -41,7 +44,8 @@ static void dgl_dwt_update_cycles(DglDwtState *s)
 
     s->updated_ns = now_ns;
     if (now_ns <= updated_ns || !s->trace_enabled ||
-        !s->cyccnt_enabled || !s->hclk_hz) {
+        !s->cyccnt_enabled || !s->hclk_hz ||
+        (s->cyccnt_disable_secure && s->cpu->env.v7m.secure)) {
         return;
     }
 
@@ -53,23 +57,30 @@ static void dgl_dwt_update_cycles(DglDwtState *s)
     s->cyccnt += (uint32_t)lo;
 }
 
-void dgl_dwt_init(DglDwtState *s, unsigned num_comparators)
+void dgl_dwt_init(DglDwtState *s, ARMCPU *cpu, unsigned num_comparators,
+                  bool has_cycle_counter)
 {
     assert(num_comparators <= DGL_DWT_MAX_COMPARATORS);
-    *s = (DglDwtState) { .num_comparators = num_comparators };
+    *s = (DglDwtState) {
+        .cpu = cpu,
+        .num_comparators = num_comparators,
+        .has_cycle_counter = has_cycle_counter,
+    };
 }
 
 void dgl_dwt_reset(DglDwtState *s)
 {
     *s = (DglDwtState) {
+        .cpu = s->cpu,
         .num_comparators = s->num_comparators,
+        .has_cycle_counter = s->has_cycle_counter,
         .hclk_hz = s->hclk_hz,
     };
 }
 
 void dgl_dwt_set_hclk(DglDwtState *s, uint64_t hz)
 {
-    if (s->num_comparators && hz != s->hclk_hz) {
+    if (s->has_cycle_counter && hz != s->hclk_hz) {
         dgl_dwt_update_cycles(s);
         s->hclk_hz = hz;
     }
@@ -77,9 +88,18 @@ void dgl_dwt_set_hclk(DglDwtState *s, uint64_t hz)
 
 void dgl_dwt_set_trace_enabled(DglDwtState *s, bool enabled)
 {
-    if (s->num_comparators && enabled != s->trace_enabled) {
+    if (s->has_cycle_counter && enabled != s->trace_enabled) {
         dgl_dwt_update_cycles(s);
-        s->trace_enabled = enabled;
+    }
+    s->trace_enabled = enabled;
+}
+
+/* Charge the outgoing security state before the CPU switches banks. */
+void dgl_dwt_sync_security_transition(DglDwtState *s)
+{
+    if (s->cyccnt_disable_secure && s->trace_enabled &&
+        s->cyccnt_enabled && s->hclk_hz) {
+        dgl_dwt_update_cycles(s);
     }
 }
 
@@ -110,9 +130,16 @@ uint32_t dgl_dwt_read(DglDwtState *s, hwaddr offset)
     switch (offset) {
     case DWT_CTRL:
         return ((uint32_t)s->num_comparators << DWT_CTRL_NUMCOMP_SHIFT) |
-               DWT_CTRL_NOTRCPKT | DWT_CTRL_NOEXTTRIG | DWT_CTRL_NOPRFCNT |
+               DWT_CTRL_NOTRCPKT | DWT_CTRL_NOPRFCNT |
+               (arm_feature(&s->cpu->env, ARM_FEATURE_V8) ?
+                0 : DWT_CTRL_NOEXTTRIG) |
+               (s->has_cycle_counter ? 0 : DWT_CTRL_NOCYCCNT) |
+               (s->cyccnt_disable_secure ? DWT_CTRL_CYCDISS : 0) |
                (s->cyccnt_enabled ? DWT_CTRL_CYCCNTENA : 0);
     case DWT_CYCCNT:
+        if (!s->has_cycle_counter) {
+            return 0;
+        }
         dgl_dwt_update_cycles(s);
         return s->cyccnt;
     }
@@ -139,7 +166,8 @@ uint32_t dgl_dwt_read(DglDwtState *s, hwaddr offset)
     }
 }
 
-bool dgl_dwt_write(DglDwtState *s, hwaddr offset, uint32_t value)
+bool dgl_dwt_write(DglDwtState *s, hwaddr offset, uint32_t value,
+                   bool secure_access)
 {
     unsigned index;
 
@@ -149,12 +177,20 @@ bool dgl_dwt_write(DglDwtState *s, hwaddr offset, uint32_t value)
 
     switch (offset) {
     case DWT_CTRL:
-        dgl_dwt_update_cycles(s);
-        s->cyccnt_enabled = value & DWT_CTRL_CYCCNTENA;
+        if (s->has_cycle_counter) {
+            dgl_dwt_update_cycles(s);
+            s->cyccnt_enabled = value & DWT_CTRL_CYCCNTENA;
+            if (secure_access &&
+                arm_feature(&s->cpu->env, ARM_FEATURE_M_SECURITY)) {
+                s->cyccnt_disable_secure = value & DWT_CTRL_CYCDISS;
+            }
+        }
         return false;
     case DWT_CYCCNT:
-        dgl_dwt_update_cycles(s);
-        s->cyccnt = value;
+        if (s->has_cycle_counter) {
+            dgl_dwt_update_cycles(s);
+            s->cyccnt = value;
+        }
         return false;
     }
 
@@ -220,10 +256,35 @@ void dgl_dwt_mark_matched(DglDwtState *s, unsigned index)
     }
 }
 
+static int dgl_dwt_pre_load(void *opaque)
+{
+    DglDwtState *s = opaque;
+
+    s->cyccnt_disable_secure = false;
+    return 0;
+}
+
+static bool dgl_dwt_secure_gate_needed(void *opaque)
+{
+    return ((DglDwtState *)opaque)->cyccnt_disable_secure;
+}
+
+static const VMStateDescription vmstate_dgl_dwt_secure_gate = {
+    .name = "armv7m/dwt/secure-gate",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = dgl_dwt_secure_gate_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(cyccnt_disable_secure, DglDwtState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 const VMStateDescription vmstate_dgl_dwt = {
     .name = "armv7m/dwt",
     .version_id = 1,
     .minimum_version_id = 1,
+    .pre_load = dgl_dwt_pre_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8_EQUAL(num_comparators, DglDwtState),
         VMSTATE_BOOL(trace_enabled, DglDwtState),
@@ -237,5 +298,9 @@ const VMStateDescription vmstate_dgl_dwt = {
         VMSTATE_UINT8_ARRAY(function, DglDwtState, DGL_DWT_MAX_COMPARATORS),
         VMSTATE_UINT8(matched, DglDwtState),
         VMSTATE_END_OF_LIST()
-    }
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_dgl_dwt_secure_gate,
+        NULL
+    },
 };

@@ -1,5 +1,6 @@
 /* Node construction. SPDX-License-Identifier: GPL-2.0-or-later */
 #include "qemu/osdep.h"
+#include "exec/clocked-icount.h"
 #include "qapi/error.h"
 #include "qemu/error-report.h"
 #include "qemu/main-loop.h"
@@ -552,6 +553,18 @@ static void dgl_build_armv7m(DglNodeMachineState *s, QDict *cpu)
         /* Held in reset until boot.start_ns (dgl_start_cb). */
         object_property_set_bool(OBJECT(armv7m), "start-powered-off", true, &error_abort);
     }
+    if (s->clocked) {
+        const char *type = dgl_desc_str(dgl_desc_dict(cpu, "properties", path),
+                                        "cpu-type", path);
+        if (strcmp(type, "cortex-m3-arm-cpu") &&
+            strcmp(type, "cortex-m4-arm-cpu") &&
+            strcmp(type, "cortex-m33-arm-cpu")) {
+            dgl_desc_fail("clocked timing requires Cortex-M3, M4 or M33");
+        }
+        object_property_set_bool(OBJECT(armv7m), "stop-on-no-cpu-clock",
+                                 true, &error_abort);
+        icount_clocked_init(DGL_DEFAULT_HCLK_HZ, &error_fatal);
+    }
     hclk = clock_new(OBJECT(container), "hclk");
     clock_set_hz(hclk, DGL_DEFAULT_HCLK_HZ);
     s->cpu_clocks[n] = hclk;
@@ -622,6 +635,9 @@ static bool dgl_build_cpus(DglNodeMachineState *s, QDict *desc, uint64_t version
             n_m++;
         }
         n++;
+    }
+    if (s->clocked && (n != 1 || n_m != 1)) {
+        dgl_desc_fail("clocked timing requires a single Cortex-M CPU per node");
     }
     if (n == 0) {
         dgl_desc_fail("cpus: needs at least one CPU");

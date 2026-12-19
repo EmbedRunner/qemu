@@ -106,11 +106,17 @@ bool dgl_coresight_watchpoint_matches(DglCoreSightState *s, CPUWatchpoint *wp)
 void dgl_coresight_set_demcr(DglCoreSightState *s, uint32_t value)
 {
     uint32_t old = s->demcr;
+    uint32_t mask = DGL_DEMCR_TRCENA;
 
-    s->demcr = value & (DGL_DEMCR_MON_EN | DGL_DEMCR_TRCENA);
+    if (s->cpu->m_debug) {
+        mask |= DGL_DEMCR_MON_EN;
+    }
+    s->demcr = value & mask;
     if ((old ^ s->demcr) & DGL_DEMCR_TRCENA) {
         dgl_dwt_set_trace_enabled(&s->dwt, s->demcr & DGL_DEMCR_TRCENA);
-        dgl_dwt_update(s);
+        if (s->dwt_comparators) {
+            dgl_dwt_update(s);
+        }
     }
     if ((old ^ s->demcr) & DGL_DEMCR_MON_EN) {
         dgl_fpb_update(s);
@@ -139,7 +145,8 @@ static MemTxResult dgl_dwt_mmio_write(void *opaque, hwaddr offset,
     if (attrs.user) {
         return MEMTX_ERROR;
     }
-    if (dgl_dwt_write(&s->dwt, offset, value)) {
+    if (dgl_dwt_write(&s->dwt, offset, value,
+                      attrs.secure || attrs.unspecified)) {
         dgl_dwt_update(s);
     }
     return MEMTX_OK;
@@ -243,8 +250,10 @@ void dgl_coresight_reset(DglCoreSightState *s, uint32_t previous_dfsr)
         memset(s->fpb_comp, 0, sizeof(s->fpb_comp));
         dgl_dwt_reset(&s->dwt);
     }
-    dgl_fpb_update(s);
-    dgl_dwt_update(s);
+    if (s->cpu->m_debug) {
+        dgl_fpb_update(s);
+        dgl_dwt_update(s);
+    }
 }
 
 void dgl_coresight_power_input(void *opaque, int n, int level)
@@ -259,19 +268,27 @@ void dgl_coresight_power_input(void *opaque, int n, int level)
     s->debug_power = powered;
     if (lost) {
         dgl_coresight_reset(s, 0);
-        armv7m_nvic_clear_debug_pending(s->cpu->env.nvic);
+        if (s->cpu->m_debug) {
+            armv7m_nvic_clear_debug_pending(s->cpu->env.nvic);
+        }
     }
 }
 
 static int dgl_coresight_post_load(void *opaque, int version_id)
 {
     DglCoreSightState *s = opaque;
+    uint32_t mask = DGL_DEMCR_TRCENA;
 
-    if (s->demcr & ~(DGL_DEMCR_MON_EN | DGL_DEMCR_TRCENA)) {
+    if (s->cpu->m_debug) {
+        mask |= DGL_DEMCR_MON_EN;
+    }
+    if (s->demcr & ~mask) {
         return -EINVAL;
     }
-    dgl_fpb_update(s);
-    dgl_dwt_update(s);
+    if (s->cpu->m_debug) {
+        dgl_fpb_update(s);
+        dgl_dwt_update(s);
+    }
     return 0;
 }
 

@@ -90,6 +90,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(ARMv7MState, ARMV7M)
  *   Input "event" delivers an event without interrupting the CPU.
  *   The "wake-irq" inputs act as NVIC inputs that can additionally qualify
  *   wakeup and pulse the "wake-irq-qualified" output, as can "event".
+ * + Property "dwt-cycle-counter" enables the guest DWT cycle counter
  * + Properties "dwt-comparators", "fpb-code-comparators" and
  *   "fpb-literal-comparators": optional guest debug resources (default 0).
  * + Properties "sleep-wake-delay-ns" and "sleep-wake-fast-delay-ns": delay

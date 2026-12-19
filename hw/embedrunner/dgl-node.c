@@ -370,6 +370,22 @@ static void dgl_node_instance_finalize(Object *obj)
     g_free(s->node_name);
 }
 
+static bool dgl_node_clocked(Object *obj, Error **errp)
+{
+    return DGL_NODE_MACHINE(obj)->clocked;
+}
+
+static void dgl_node_set_clocked(Object *obj, bool value, Error **errp)
+{
+    DglNodeMachineState *s = DGL_NODE_MACHINE(obj);
+
+    if (s->devices) {
+        error_setg(errp, "CPU timing is fixed after machine startup");
+        return;
+    }
+    s->clocked = value;
+}
+
 static void dgl_node_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -387,6 +403,8 @@ static void dgl_node_class_init(ObjectClass *oc, const void *data)
     mc->default_ram_id = "dgl.ram";
     mc->default_ram_size = DGL_M0_ARENA_SIZE;
 
+    object_class_property_add_bool(oc, "cortex-m-clocked", dgl_node_clocked,
+                                   dgl_node_set_clocked);
     object_class_property_add_str(oc, "desc", dgl_node_get_desc, dgl_node_set_desc);
     object_class_property_set_description(oc, "desc",
                                           "Node description (JSON) written by the core");

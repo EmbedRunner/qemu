@@ -1080,7 +1080,8 @@ struct ArchCPU {
     qemu_irq m_fp_exceptions[ARM_M_NUM_FP_EXCEPTIONS];
 
     /* Optional M-profile debug resources exposed to guest firmware. */
-    DglCoreSightState *m_debug;
+    DglCoreSightState *m_debug; /* Guest breakpoint and watchpoint delivery */
+    DglCoreSightState *m_coresight; /* DWT registers and DEMCR */
 
     /* Cortex-M3 erratum 563915: exception entry and return omit the event. */
     bool m_erratum_563915;

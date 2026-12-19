@@ -254,7 +254,7 @@ static void armv7m_cpuclk_update(void *opaque, ClockEvent event)
 {
     ARMv7MState *s = opaque;
 
-    if (s->cpu && s->cpu->m_debug && s->coresight.dwt_comparators) {
+    if (s->coresight.cpu && s->coresight.dwt_cycle_counter) {
         dgl_dwt_set_hclk(&s->coresight.dwt, clock_get_hz(s->cpuclk));
     }
 
@@ -750,8 +750,17 @@ static void armv7m_realize(DeviceState *dev, Error **errp)
             return;
         }
         s->cpu->m_debug = &s->coresight;
+    }
+    if (s->coresight.dwt_cycle_counter &&
+        !arm_feature(&s->cpu->env, ARM_FEATURE_M_MAIN)) {
+        error_setg(errp, "armv7m: DWT cycle counter requires the Main Extension");
+        return;
+    }
+    if (s->cpu->m_debug || s->coresight.dwt_cycle_counter) {
+        s->cpu->m_coresight = &s->coresight;
         s->coresight.cpu = s->cpu;
-        dgl_dwt_init(&s->coresight.dwt, s->coresight.dwt_comparators);
+        dgl_dwt_init(&s->coresight.dwt, s->cpu, s->coresight.dwt_comparators,
+                     s->coresight.dwt_cycle_counter);
     }
 
     if (!qdev_realize(DEVICE(s->cpu), NULL, errp)) {
@@ -853,7 +862,7 @@ static void armv7m_realize(DeviceState *dev, Error **errp)
     memory_region_add_subregion_overlap(&s->container, 0xe0000000,
                                         &s->defaultmem, -1);
 
-    if (s->coresight.dwt_comparators) {
+    if (s->coresight.dwt_comparators || s->coresight.dwt_cycle_counter) {
         memory_region_init_io(&s->dwtmem, OBJECT(s), &dgl_coresight_dwt_ops,
                               &s->coresight, "dwt", DGL_DWT_SIZE);
         memory_region_add_subregion_overlap(&s->container, 0xe0001000,
@@ -1018,6 +1027,8 @@ static const Property armv7m_properties[] = {
     DEFINE_PROP_UINT32("mpu-s-regions", ARMv7MState, mpu_s_regions, UINT_MAX),
     DEFINE_PROP_UINT32("cpuid-revision", ARMv7MState, cpuid_revision, UINT_MAX),
     DEFINE_PROP_UINT32("systick-calib", ARMv7MState, systick_calib, UINT_MAX),
+    DEFINE_PROP_BOOL("dwt-cycle-counter", ARMv7MState,
+                     coresight.dwt_cycle_counter, false),
     DEFINE_PROP_UINT32("dwt-comparators", ARMv7MState,
                        coresight.dwt_comparators, 0),
     DEFINE_PROP_UINT32("fpb-code-comparators", ARMv7MState,
@@ -1230,7 +1241,7 @@ static bool armv7m_coresight_needed(void *opaque)
 {
     ARMv7MState *s = opaque;
 
-    return s->cpu->m_debug != NULL;
+    return s->cpu->m_coresight != NULL;
 }
 
 static const VMStateDescription vmstate_armv7m_coresight = {

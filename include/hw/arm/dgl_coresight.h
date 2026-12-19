@@ -21,6 +21,7 @@
 typedef struct DglCoreSightState {
     ARMCPU *cpu;
     DglDwtState dwt;
+    bool dwt_cycle_counter;
     uint32_t dwt_comparators;
     uint32_t fpb_code_comparators;
     uint32_t fpb_literal_comparators;

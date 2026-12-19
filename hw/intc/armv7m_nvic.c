@@ -1373,9 +1373,9 @@ static uint32_t nvic_readl(NVICState *s, uint32_t offset, MemTxAttrs attrs)
     case 0xd30: /* Debug Fault Status.  */
         return cpu->env.v7m.dfsr;
     case 0xdfc: /* Debug Exception and Monitor Control */
-        if (cpu->m_debug) {
-            val = cpu->m_debug->demcr;
-            if (s->vectors[ARMV7M_EXCP_DEBUG].pending) {
+        if (cpu->m_coresight) {
+            val = cpu->m_coresight->demcr;
+            if (cpu->m_debug && s->vectors[ARMV7M_EXCP_DEBUG].pending) {
                 val |= DGL_DEMCR_MON_PEND;
             }
             return val;
@@ -1965,8 +1965,11 @@ static void nvic_writel(NVICState *s, uint32_t offset, uint32_t value,
         cpu->env.v7m.dfsr &= ~value; /* W1C */
         break;
     case 0xdfc: /* Debug Exception and Monitor Control */
-        if (cpu->m_debug) {
-            dgl_coresight_set_demcr(cpu->m_debug, value);
+        if (cpu->m_coresight) {
+            dgl_coresight_set_demcr(cpu->m_coresight, value);
+            if (!cpu->m_debug) {
+                break;
+            }
             /* Software can pend DebugMonitor independently of MON_EN. */
             if (value & DGL_DEMCR_MON_PEND) {
                 nvic_update_pending_state(s, &s->vectors[ARMV7M_EXCP_DEBUG],
