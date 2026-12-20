@@ -80,8 +80,16 @@ if [[ -f "$build/config-host.mak" ]]; then
     done
 fi
 if [[ ! -f "$build/build.ninja" || "$reconfigure" == 1 ]]; then
+    configure_args=(--target-list="$targets" --disable-docs --disable-werror)
+    # The macOS 27 SDK removed the PGTask APIs used by QEMU's optional
+    # virtual GPU. EmbedRunner uses emulated displays and does not need it.
+    if [[ $(uname -s) == Darwin && ${DGL_QEMU_CONFIGURE_ARGS:-} != *-pvg* ]]; then
+        sdk_version=$(xcrun --show-sdk-version 2>/dev/null || true)
+        if [[ ${sdk_version%%.*} =~ ^[0-9]+$ && ${sdk_version%%.*} -ge 27 ]]; then
+            configure_args+=(--disable-pvg)
+        fi
+    fi
     # Configure overrides are passed as shell words, as in the product build.
-    (cd "$build" && "$root/configure" --target-list="$targets" --disable-docs \
-        --disable-werror ${DGL_QEMU_CONFIGURE_ARGS:-})
+    (cd "$build" && "$root/configure" "${configure_args[@]}" ${DGL_QEMU_CONFIGURE_ARGS:-})
 fi
 ninja -C "$build" "$@"
