@@ -107,9 +107,9 @@ static uint32_t dgl_mmio_attrs(MemTxAttrs attrs)
            (!attrs.unspecified ? DGL_MMIO_ATTR_VALID : 0);
 }
 
-static MemTxResult dgl_proxy_access(DglProxyRegion *r, hwaddr offset,
-                                    uint64_t *value, unsigned size, bool write,
-                                    MemTxAttrs attrs)
+static MemTxResult dgl_proxy_beat(DglProxyRegion *r, hwaddr offset,
+                                  uint64_t *value, unsigned size, bool write,
+                                  MemTxAttrs attrs)
 {
     if (!r->s->link) {
         return MEMTX_OK;
@@ -139,6 +139,32 @@ static MemTxResult dgl_proxy_access(DglProxyRegion *r, hwaddr offset,
         *value = 0;
     }
     return MEMTX_OK;
+}
+
+/*
+ * TCG may combine LDRD/STRD into one aligned access. A modeled SRAM
+ * controller sees two word transfers. Stop at the first failed beat.
+ */
+static MemTxResult dgl_proxy_access(DglProxyRegion *r, hwaddr offset,
+                                    uint64_t *value, unsigned size, bool write,
+                                    MemTxAttrs attrs)
+{
+    if (size != 8 || !r->split_word_pairs) {
+        return dgl_proxy_beat(r, offset, value, size, write, attrs);
+    }
+
+    uint64_t lo = (uint32_t)*value;
+    uint64_t hi = *value >> 32;
+    MemTxResult ret = dgl_proxy_beat(r, offset, &lo, 4, write, attrs);
+
+    if (ret != MEMTX_OK) {
+        return ret;
+    }
+    ret = dgl_proxy_beat(r, offset + 4, &hi, 4, write, attrs);
+    if (!write && ret == MEMTX_OK) {
+        *value = (uint32_t)lo | (hi << 32);
+    }
+    return ret;
 }
 
 /*
@@ -235,7 +261,8 @@ static MemTxResult dgl_proxy_write(void *opaque, hwaddr offset, uint64_t value,
  * TCG can issue one aligned 64-bit load for an M-profile LDRD. Preserve
  * that width through the existing link so a counter model can sample both
  * halves at the same instant and reject unsupported register pairs.
- * Keep the original limits on stores, ROM views and other profiles.
+ * Only modeled memory apertures handle paired stores. Keep ROM views
+ * and other profiles unchanged.
  */
 static bool dgl_proxy_accepts(void *opaque, hwaddr offset, unsigned size,
                               bool is_write, MemTxAttrs attrs)
@@ -249,7 +276,8 @@ static bool dgl_proxy_accepts(void *opaque, hwaddr offset, unsigned size,
     }
 
     return size <= 4 ||
-           (size == 8 && !is_write && r->s->num_armv7m &&
+           (size == 8 && r->s->num_armv7m &&
+            (!is_write || r->split_word_pairs) &&
             offset < memory_region_size(&r->mr) &&
             memory_region_size(&r->mr) - offset >= size);
 }

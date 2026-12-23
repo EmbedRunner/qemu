@@ -26,6 +26,12 @@ fn main() {
         (FAULT, CHILD, 0, false, MMIO_ATTR_VALID),
         (1, 4, 0, false, S),
         (0, 0, 1, false, S),
+        (2, 0, 0, true, S),
+        (2, 4, 0, true, S),
+        (2, 0, 1, false, S),
+        (2, 4, 1, false, S),
+        (2, 8, 0, true, S),
+        (0, 0, 0, false, S),
         (0, 0, 0, true, S),
     ];
     println!("ready");
@@ -54,6 +60,9 @@ fn main() {
                 req.pc
             );
         }
+        if req.region == 2 {
+            assert_eq!(req.size.bytes(), 4);
+        }
         let (status, value, effects) = match next {
             1 | 5 => {
                 assert_eq!(req.value, if next == 1 { 1 } else { 2 });
@@ -72,7 +81,17 @@ fn main() {
                 (MmioStatus::Ok, 0, effects)
             }
             7 => (MmioStatus::Ok, 0xcc, vec![]),
-            9 => {
+            9 | 10 => {
+                assert_eq!(req.value, if next == 9 { 0xdead_beef } else { 0x1234_5678 });
+                (MmioStatus::Ok, 0, vec![])
+            }
+            11 => (MmioStatus::Ok, 17, vec![]),
+            12 => (MmioStatus::Ok, 34, vec![]),
+            14 => {
+                assert_eq!(req.size.bytes(), 8);
+                (MmioStatus::Ok, (68 << 32) | 51, vec![])
+            }
+            15 => {
                 assert_eq!(req.value, 3);
                 (MmioStatus::Ok, 0, vec![])
             }

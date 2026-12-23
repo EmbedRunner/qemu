@@ -60,7 +60,9 @@ def check(binary, work, regions):
         "devices": [], "crossings": [], "wires": [],
         "proxy_regions": [
             {"id": 0, "base": 0x40000000, "size": 0x400, "aliases": [0x40001000]},
-            {"id": 1, "base": 0xe0082400, "size": 0x400}],
+            {"id": 1, "base": 0xe0082400, "size": 0x400},
+            {"id": 2, "base": 0x60000000, "size": 0x400,
+             "aliases": [0x60001000], "split_word_pairs": True}],
     }))
     link = f"emrun-protect-{os.getpid()}"
     with subprocess.Popen([work / "target/debug/cortex-m-protection-peer", link],
@@ -89,7 +91,7 @@ def main():
         for regions in (None, 3):
             prepare(work, sdk, 8 if regions is None else regions)
             check(binary, work, regions)
-    print("PASS M33 attribution, initial and live CPU permissions, and denied MMIO alias")
+    print("PASS M33 attribution, CPU permissions, denied MMIO alias and paired transfers")
 
 
 if __name__ == "__main__":

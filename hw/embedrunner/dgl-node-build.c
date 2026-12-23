@@ -774,6 +774,9 @@ static void dgl_build_proxy_regions(DglNodeMachineState *s, QList *regions)
         r->base = dgl_desc_u64(d, "base", name);
         r->fault_on_error = qdict_haskey(d, "fault_on_error") &&
                             dgl_desc_bool(d, "fault_on_error", name);
+        r->split_word_pairs = s->num_armv7m &&
+                              qdict_haskey(d, "split_word_pairs") &&
+                              dgl_desc_bool(d, "split_word_pairs", name);
         size = dgl_desc_u64(d, "size", name);
         if (size == 0) {
             dgl_desc_fail("%s: size must not be 0", name);
@@ -817,6 +820,7 @@ static void dgl_build_proxy_regions(DglNodeMachineState *s, QList *regions)
                 a->id = r->id;
                 a->view = ++view;
                 a->fault_on_error = r->fault_on_error;
+                a->split_word_pairs = r->split_word_pairs;
                 memory_region_init_io(&a->mr, OBJECT(s), &dgl_proxy_ops, a,
                                       label, size);
                 memory_region_add_subregion(get_system_memory(), a->base, &a->mr);

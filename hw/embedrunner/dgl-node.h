@@ -131,6 +131,7 @@ typedef struct DglProxyRegion {
     uint64_t offset;   /* For a RAM-backed ROM device view, slice offset. */
     DglMemory *memory; /* only for a controlled memory */
     bool fault_on_error;
+    bool split_word_pairs; /* M-profile memory aperture, not registers */
     bool external_ppb;
 } DglProxyRegion;
 extern const char *dgl_desc_name;

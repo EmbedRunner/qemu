@@ -154,6 +154,37 @@ start:
     bl read_word
     cmp r4, #6
     bne fail
+
+    /* A combined store and an alias load must each reach SRAM as two
+     * words. The peer returns different data to check the load order. */
+    ldr r7, =0x60000000
+    ldr r0, =0xdeadbeef
+    ldr r1, =0x12345678
+    strd r0, r1, [r7]
+    ldr r2, =0x60001000
+    ldrd r0, r1, [r2]
+    cmp r0, #17
+    bne fail
+    cmp r1, #34
+    bne fail
+
+    /* A denial on the first word suppresses the second. */
+    adds r7, #8
+    adr.w r8, pair_done
+    adr.w r9, pair_store
+pair_store:
+    strd r0, r1, [r7]
+pair_done:
+    cmp r4, #7
+    bne fail
+
+    /* A register pair still gives the model a single snapshot. */
+    ldr r7, =CONTROL
+    ldrd r0, r1, [r7]
+    cmp r0, #51
+    bne fail
+    cmp r1, #68
+    bne fail
     movs r0, #3
     bl control
     movs r1, #0
