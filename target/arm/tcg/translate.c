@@ -3797,6 +3797,12 @@ static bool op_load_rr(DisasContext *s, arg_ldst_rr *a,
      */
     op_addr_rr_post(s, a, addr);
     store_reg_from_load(s, a->rt, tmp);
+    if (s->v7m_erratum_752419 && a->rt == 13 && (mop & MO_SIZE) == MO_32) {
+        /* Expose the data phase to IRQ arbitration after writeback. */
+        tcg_gen_st8_i32(tcg_constant_i32(1), tcg_env,
+                        offsetof(CPUARMState, v7m.sp_load_boundary));
+        s->base.is_jmp = DISAS_UPDATE_EXIT;
+    }
     return true;
 }
 
@@ -4002,6 +4008,12 @@ static bool op_load_ri(DisasContext *s, arg_ldst_ri *a,
      */
     op_addr_ri_post(s, a, addr);
     store_reg_from_load(s, a->rt, tmp);
+    if (s->v7m_erratum_752419 && a->rt == 13 && (mop & MO_SIZE) == MO_32) {
+        /* Expose the data phase to IRQ arbitration after writeback. */
+        tcg_gen_st8_i32(tcg_constant_i32(1), tcg_env,
+                        offsetof(CPUARMState, v7m.sp_load_boundary));
+        s->base.is_jmp = DISAS_UPDATE_EXIT;
+    }
     return true;
 }
 
@@ -4035,6 +4047,20 @@ static bool op_ldrd_ri(DisasContext *s, arg_ldst_ri *a, int rt2)
 
     addr = op_addr_ri_pre(s, a);
 
+    if (s->v7m_erratum_602117 && a->rn == a->rt && !a->w &&
+        s->pc_curr >= 0x20000000 && s->pc_curr < 0xe0000000) {
+        /* System-bus code can commit the first destination even if
+         * the following beat faults. Preserve the original EA. */
+        TCGv_i32 next = tcg_temp_new_i32();
+        TCGv_i32 word = tcg_temp_new_i32();
+
+        tcg_gen_addi_i32(next, addr, 4);
+        gen_aa32_ld_i32(s, word, addr, get_mem_index(s), MO_UL | MO_ALIGN);
+        store_reg(s, a->rt, word);
+        gen_aa32_ld_i32(s, word, next, get_mem_index(s), MO_UL | MO_ALIGN);
+        store_reg(s, rt2, word);
+        return true;
+    }
     do_ldrd_load(s, addr, a->rt, rt2);
 
     /* LDRD w/ base writeback is undefined if the registers overlap.  */
@@ -6493,6 +6519,8 @@ static void arm_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     dc->fgt_active = EX_TBFLAG_ANY(tb_flags, FGT_ACTIVE);
     dc->fgt_svc = EX_TBFLAG_ANY(tb_flags, FGT_SVC);
     dc->v7m_erratum_463764_entry = false;
+    dc->v7m_erratum_602117 = env_archcpu(env)->m_erratum_602117;
+    dc->v7m_erratum_752419 = env_archcpu(env)->m_erratum_752419;
 
     if (arm_feature(env, ARM_FEATURE_M)) {
         dc->vfp_enabled = 1;
@@ -6787,6 +6815,10 @@ static void thumb_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
     TCGOp *insn_eci_rewind = NULL;
     uint32_t insn_eci_pc_save = -1;
 
+    if (dc->v7m_erratum_752419) {
+        tcg_gen_st8_i32(tcg_constant_i32(0), tcg_env,
+                        offsetof(CPUARMState, v7m.sp_load_boundary));
+    }
     /* Misaligned thumb PC is architecturally impossible. */
     assert((dc->base.pc_next & 1) == 0);
 

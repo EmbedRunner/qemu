@@ -573,6 +573,32 @@ static const VMStateDescription vmstate_erratum_463764 = {
     },
 };
 
+static bool erratum_752419_needed(void *opaque)
+{
+    ARMCPU *cpu = opaque;
+
+    return cpu->m_erratum_752419 && cpu->env.v7m.sp_load_boundary;
+}
+
+static int erratum_752419_post_load(void *opaque, int version_id)
+{
+    ARMCPU *cpu = opaque;
+
+    return cpu->m_erratum_752419 ? 0 : -EINVAL;
+}
+
+static const VMStateDescription vmstate_erratum_752419 = {
+    .name = "cpu/m/erratum-752419",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = erratum_752419_needed,
+    .post_load = erratum_752419_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(env.v7m.sp_load_boundary, ARMCPU),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_m = {
     .name = "cpu/m",
     .version_id = 4,
@@ -601,6 +627,7 @@ static const VMStateDescription vmstate_m = {
         &vmstate_m_fp,
         &vmstate_m_mve,
         &vmstate_erratum_463764,
+        &vmstate_erratum_752419,
         NULL
     }
 };
@@ -1106,6 +1133,7 @@ static int cpu_pre_load(void *opaque)
     env->irq_line_state = UINT32_MAX;
 
     /* Loading an older or non-triggering snapshot must discard the latch. */
+    env->v7m.sp_load_boundary = false;
     env->v7m.erratum_463764_entry = false;
     if (env->halt_reason == HALT_ERRATUM_463764) {
         env->halt_reason = NOT_HALTED;

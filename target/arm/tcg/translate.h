@@ -164,6 +164,8 @@ typedef struct DisasContext {
     bool mve_no_pred;
     /* The only instruction in the opted-in nested handler's first TB. */
     bool v7m_erratum_463764_entry;
+    bool v7m_erratum_602117;
+    bool v7m_erratum_752419;
     /* True if fine-grained traps are active */
     bool fgt_active;
     /* True if fine-grained trap on SVC is enabled */

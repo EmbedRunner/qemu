@@ -1104,7 +1104,12 @@ void armv7m_nvic_bkpt(NVICState *s)
     CPUARMState *env = &s->cpu->env;
 
     if (s->cpu->m_debug) {
-        env->v7m.dfsr |= R_V7M_DFSR_BKPT_MASK;
+        /* Arm 463763 affects only a nested, dispatchable DebugMonitor. */
+        if (!s->cpu->m_erratum_463763 || !env->v7m.exception ||
+            env->v7m.exception == ARMV7M_EXCP_DEBUG ||
+            !armv7m_nvic_get_ready_status(s, ARMV7M_EXCP_DEBUG, false)) {
+            env->v7m.dfsr |= R_V7M_DFSR_BKPT_MASK;
+        }
         if (!armv7m_nvic_get_ready_status(s, ARMV7M_EXCP_DEBUG, false)) {
             env->v7m.hfsr |= R_V7M_HFSR_DEBUGEVT_MASK;
             armv7m_nvic_set_pending(s, ARMV7M_EXCP_HARD, false);

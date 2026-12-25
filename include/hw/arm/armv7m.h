@@ -160,6 +160,10 @@ struct ARMv7MState {
     uint8_t sleep_halt_reason;
     uint8_t lockup_halt_reason;
     bool sleep_held;
+    bool short_fetch;
+    bool skip_wfe;
+    bool tick_wake;
+    int64_t fetch_deadline;
     bool sleep_released;
     bool wake_reported;
 
@@ -180,6 +184,9 @@ struct ARMv7MState {
     bool enable_bitband;
     bool enable_sleep_signals;
     bool erratum_563915;
+    bool erratum_463763;
+    bool erratum_752419;
+    bool erratum_602117;
     bool erratum_740455;
     bool erratum_463764;
     bool stop_on_no_cpu_clock;

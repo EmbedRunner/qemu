@@ -652,6 +652,7 @@ typedef struct CPUArchState {
         uint32_t ltpsize;
         uint32_t vpr;
         bool erratum_463764_entry;
+        bool sp_load_boundary; /* Arm 752419, cleared by next instruction. */
     } v7m;
 
     /* Information associated with an exception about to be taken:
@@ -1085,6 +1086,9 @@ struct ArchCPU {
 
     /* Cortex-M3 erratum 563915: exception entry and return omit the event. */
     bool m_erratum_563915;
+    bool m_erratum_463763;
+    bool m_erratum_752419;
+    bool m_erratum_602117;
     /* Cortex-M3 erratum 740455: unmapped fetch following SVC. */
     bool m_erratum_740455;
     bool m_erratum_463764;

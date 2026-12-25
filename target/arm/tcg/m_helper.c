@@ -2483,6 +2483,11 @@ void arm_v7m_cpu_do_interrupt(CPUState *cs)
         armv7m_nvic_bkpt(env->nvic);
         break;
     case EXCP_IRQ:
+        if (cpu->m_erratum_752419 && env->v7m.sp_load_boundary) {
+            /* Single-word Thumb loads into SP are all 32-bit encodings. */
+            env->regs[15] -= 4;
+            env->v7m.sp_load_boundary = false;
+        }
         break;
     case EXCP_EXCEPTION_EXIT:
     case EXCP_EXIT_463764:

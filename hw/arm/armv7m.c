@@ -379,6 +379,13 @@ static void armv7m_notify_sleep(void *opaque, bool defer)
     ARMv7MState *s = opaque;
     ARMHaltReason reason = armv7m_wait_reason(s);
 
+    if (s->fetch_deadline && reason == NOT_HALTED) {
+        if (!defer && qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < s->fetch_deadline) {
+            /* Deterministic corruption: discard the first fetched halfword. */
+            s->cpu->env.regs[15] += 2;
+        }
+        s->fetch_deadline = 0;
+    }
     if (!defer && reason != NOT_HALTED &&
         !qatomic_read(&s->sleep_report_enabled) &&
         !armv7m_sleep_wake_requested(s, reason)) {
@@ -414,9 +421,29 @@ static void armv7m_sleep_report_input(void *opaque, int n, int level)
 
     qatomic_set(&s->sleep_report_enabled, level != 0);
     qatomic_set(&s->cpu->m_sleep_notify,
-                (s->sleep_report_enabled || s->sleep_wake_timer) ?
+                (s->sleep_report_enabled || s->sleep_wake_timer ||
+                 s->enable_sleep_signals) ?
                 armv7m_notify_sleep : NULL);
     armv7m_notify_sleep(s, true);
+}
+
+/* SoC requests are qualified by the flash, clock and debug models. */
+static void armv7m_short_fetch(void *opaque, int n, int level)
+{
+    ARMv7MState *s = opaque;
+    s->short_fetch = level;
+}
+
+static void armv7m_skip_wfe(void *opaque, int n, int level)
+{
+    ARMv7MState *s = opaque;
+    s->skip_wfe = level;
+}
+
+static void armv7m_tick_wake(void *opaque, int n, int level)
+{
+    ARMv7MState *s = opaque;
+    s->tick_wake = level;
 }
 
 static bool armv7m_sleep_prepare(void *opaque, bool wfe)
@@ -427,7 +454,12 @@ static bool armv7m_sleep_prepare(void *opaque, bool wfe)
     bool deep = request && (env->v7m.scr[M_REG_NS] & R_V7M_SCR_SLEEPDEEP_MASK);
     bool already_awake;
 
+    s->fetch_deadline = 0;
     if (!deep) {
+        if (s->short_fetch && env->regs[15] < 0x20000000) {
+            s->fetch_deadline = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                                clock_ticks_to_ns(s->cpuclk, 2);
+        }
         return !s->sleep_wake_timer ||
                (!(wfe && qatomic_xchg(&env->event_register, false)) &&
                 !cpu_has_work(CPU(s->cpu)));
@@ -447,6 +479,9 @@ static bool armv7m_sleep_prepare(void *opaque, bool wfe)
     s->sleep_wait = wfe ? HALT_WFE : HALT_WFI;
     s->wake_reported = false;
     qemu_irq_pulse(request);
+    if (wfe && s->skip_wfe && !s->sleep_released) {
+        env->regs[15] += 2;
+    }
 
     /* A synchronous veto skips the halt. A later release wakes the CPU. */
     return !qatomic_xchg(&s->sleep_released, false);
@@ -471,6 +506,17 @@ static void armv7m_queue_wake(ARMv7MState *s)
          * time. An idle CPU remains held until the controller releases it.
          */
         timer_mod_ns(s->wake_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    }
+}
+
+static void armv7m_systick_irq(void *opaque, int n, int level)
+{
+    ARMv7MState *s = opaque;
+
+    qemu_set_irq(qdev_get_gpio_in_named(DEVICE(&s->nvic),
+                                        "systick-trigger", M_REG_NS), level);
+    if (level && s->tick_wake && s->sleep_wait != NOT_HALTED) {
+        armv7m_queue_wake(s);
     }
 }
 
@@ -542,6 +588,7 @@ static void armv7m_sleep_reset(DeviceState *dev)
 {
     ARMv7MState *s = ARMV7M(dev);
 
+    s->fetch_deadline = 0;
     if (s->wake_timer) {
         qatomic_set(&s->sleep_held, false);
         s->sleep_wait = NOT_HALTED;
@@ -712,7 +759,11 @@ static void armv7m_realize(DeviceState *dev, Error **errp)
     s->cpu->env.nvic = &s->nvic;
     s->nvic.cpu = s->cpu;
     s->cpu->m_erratum_563915 = s->erratum_563915;
-    if ((s->erratum_463764 || s->erratum_740455 || s->erratum_563915) &&
+    s->cpu->m_erratum_463763 = s->erratum_463763;
+    s->cpu->m_erratum_752419 = s->erratum_752419;
+    s->cpu->m_erratum_602117 = s->erratum_602117;
+    if ((s->erratum_463764 || s->erratum_740455 || s->erratum_563915 ||
+         s->erratum_602117 || s->erratum_752419 || s->erratum_463763) &&
         (!arm_feature(&s->cpu->env, ARM_FEATURE_V7) ||
          arm_feature(&s->cpu->env, ARM_FEATURE_V8))) {
         error_setg(errp, "armv7m: Cortex-M3 errata require Armv7-M");
@@ -730,6 +781,7 @@ static void armv7m_realize(DeviceState *dev, Error **errp)
         }
         s->cpu->m_sleep_prepare = armv7m_sleep_prepare;
         s->cpu->m_sleep_held = &s->sleep_held;
+        s->cpu->m_sleep_notify = armv7m_notify_sleep;
         s->cpu->m_sleep_released = &s->sleep_released;
     }
     if (s->sleep_wake_delay_ns || s->sleep_wake_fast_delay_ns) {
@@ -804,6 +856,9 @@ static void armv7m_realize(DeviceState *dev, Error **errp)
         qdev_init_gpio_out_named(dev, &s->wake_qualified,
                                  "wake-irq-qualified", 1);
         qdev_init_gpio_in_named(dev, armv7m_sleep_hold, "sleep-hold", 1);
+        qdev_init_gpio_in_named(dev, armv7m_short_fetch, "short-fetch", 1);
+        qdev_init_gpio_in_named(dev, armv7m_skip_wfe, "skip-wfe", 1);
+        qdev_init_gpio_in_named(dev, armv7m_tick_wake, "tick-wake", 1);
         qdev_init_gpio_in_named(dev, armv7m_sleep_cancel, "sleep-cancel", 1);
         qdev_init_gpio_in_named(dev, armv7m_event_input, "event", 1);
         qdev_init_gpio_in_named(dev, armv7m_wake_irq, "wake-irq",
@@ -917,8 +972,7 @@ static void armv7m_realize(DeviceState *dev, Error **errp)
         return;
     }
     sysbus_connect_irq(SYS_BUS_DEVICE(&s->systick[M_REG_NS]), 0,
-                       qdev_get_gpio_in_named(DEVICE(&s->nvic),
-                                              "systick-trigger", M_REG_NS));
+                       qemu_allocate_irq(armv7m_systick_irq, s, 0));
 
     if (arm_feature(&s->cpu->env, ARM_FEATURE_M_SECURITY)) {
         /*
@@ -1011,6 +1065,9 @@ static const Property armv7m_properties[] = {
     DEFINE_PROP_BOOL("enable-sleep-signals", ARMv7MState, enable_sleep_signals,
                      false),
     DEFINE_PROP_BOOL("erratum-563915", ARMv7MState, erratum_563915, false),
+    DEFINE_PROP_BOOL("erratum-463763", ARMv7MState, erratum_463763, false),
+    DEFINE_PROP_BOOL("erratum-752419", ARMv7MState, erratum_752419, false),
+    DEFINE_PROP_BOOL("erratum-602117", ARMv7MState, erratum_602117, false),
     DEFINE_PROP_BOOL("erratum-740455", ARMv7MState, erratum_740455, false),
     DEFINE_PROP_BOOL("erratum-463764", ARMv7MState, erratum_463764, false),
     DEFINE_PROP_UINT32("sleep-wake-delay-ns", ARMv7MState,
@@ -1070,7 +1127,7 @@ static int armv7m_sleep_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_armv7m_sleep = {
     .name = "armv7m/sleep",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .needed = armv7m_sleep_needed,
     .pre_save = armv7m_sleep_pre_save,
@@ -1082,6 +1139,10 @@ static const VMStateDescription vmstate_armv7m_sleep = {
         VMSTATE_UINT8(sleep_halt_reason, ARMv7MState),
         VMSTATE_BOOL(wake_reported, ARMv7MState),
         VMSTATE_TIMER_PTR(wake_timer, ARMv7MState),
+        VMSTATE_BOOL_V(skip_wfe, ARMv7MState, 2),
+        VMSTATE_BOOL_V(tick_wake, ARMv7MState, 2),
+        VMSTATE_BOOL_V(short_fetch, ARMv7MState, 2),
+        VMSTATE_INT64_V(fetch_deadline, ARMv7MState, 2),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -1114,7 +1175,8 @@ static int armv7m_sleep_report_post_load(void *opaque, int version_id)
     }
     /* The board restores the receiving device and the last output level. */
     qatomic_set(&s->cpu->m_sleep_notify,
-                (s->sleep_report_enabled || s->sleep_wake_timer) ?
+                (s->sleep_report_enabled || s->sleep_wake_timer ||
+                 s->enable_sleep_signals) ?
                 armv7m_notify_sleep : NULL);
     return 0;
 }
