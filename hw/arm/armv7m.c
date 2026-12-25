@@ -8,6 +8,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "exec/clocked-icount.h"
 #include "hw/arm/armv7m.h"
 #include "qapi/error.h"
 #include "hw/core/sysbus.h"
@@ -428,6 +429,17 @@ static void armv7m_sleep_report_input(void *opaque, int n, int level)
 }
 
 /* SoC requests are qualified by the flash, clock and debug models. */
+static void armv7m_memory_line(void *opaque, int n, int level)
+{
+#ifdef CONFIG_TCG
+    ARMv7MState *s = opaque;
+
+    if (s->memory_timing && icount_clocked) {
+        icount_memory_lines = deposit32(icount_memory_lines, n, 1, !!level);
+    }
+#endif
+}
+
 static void armv7m_short_fetch(void *opaque, int n, int level)
 {
     ARMv7MState *s = opaque;
@@ -856,6 +868,12 @@ static void armv7m_realize(DeviceState *dev, Error **errp)
         qdev_init_gpio_out_named(dev, &s->wake_qualified,
                                  "wake-irq-qualified", 1);
         qdev_init_gpio_in_named(dev, armv7m_sleep_hold, "sleep-hold", 1);
+#ifdef CONFIG_TCG
+        if (s->memory_timing && icount_clocked) {
+            icount_memory_timing = true;
+        }
+#endif
+        qdev_init_gpio_in_named(dev, armv7m_memory_line, "memory-line", 5);
         qdev_init_gpio_in_named(dev, armv7m_short_fetch, "short-fetch", 1);
         qdev_init_gpio_in_named(dev, armv7m_skip_wfe, "skip-wfe", 1);
         qdev_init_gpio_in_named(dev, armv7m_tick_wake, "tick-wake", 1);
@@ -1067,6 +1085,7 @@ static const Property armv7m_properties[] = {
     DEFINE_PROP_BOOL("erratum-563915", ARMv7MState, erratum_563915, false),
     DEFINE_PROP_BOOL("erratum-463763", ARMv7MState, erratum_463763, false),
     DEFINE_PROP_BOOL("erratum-752419", ARMv7MState, erratum_752419, false),
+    DEFINE_PROP_BOOL("memory-timing", ARMv7MState, memory_timing, false),
     DEFINE_PROP_BOOL("erratum-602117", ARMv7MState, erratum_602117, false),
     DEFINE_PROP_BOOL("erratum-740455", ARMv7MState, erratum_740455, false),
     DEFINE_PROP_BOOL("erratum-463764", ARMv7MState, erratum_463764, false),

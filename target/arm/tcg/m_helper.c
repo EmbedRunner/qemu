@@ -26,6 +26,32 @@
 #endif
 #include "qemu/plugin.h"
 
+#ifndef CONFIG_USER_ONLY
+#include "exec/clocked-icount.h"
+#endif
+
+/* Clocked F1 memory matrix. The ports arbitrate independently. DMA owns
+ * its data phase, so a competing core request waits one HCLK. A sequential
+ * prefetched halfword uses the buffered word. Peripheral MMIO is unchanged. */
+void HELPER(v7m_bus)(CPUARMState *env, uint32_t addr, uint32_t fetch)
+{
+#ifndef CONFIG_USER_ONLY
+    unsigned lines = icount_memory_lines;
+    unsigned cost = 0;
+
+    if ((addr >> 24) == 0x08 || addr < 0x20000) {
+        if (!fetch || !(lines & 4) || !(addr & 2)) {
+            cost = (lines & 3) + ((lines >> 3) & 1);
+        }
+    } else if ((addr >> 24) == 0x20) {
+        cost = (lines >> 4) & 1;
+    }
+    if (cost) {
+        icount_memory_wait(env_cpu(env), cost);
+    }
+#endif
+}
+
 static void v7m_msr_xpsr(CPUARMState *env, uint32_t mask,
                          uint32_t reg, uint32_t val)
 {

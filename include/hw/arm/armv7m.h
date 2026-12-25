@@ -186,6 +186,7 @@ struct ARMv7MState {
     bool erratum_563915;
     bool erratum_463763;
     bool erratum_752419;
+    bool memory_timing;
     bool erratum_602117;
     bool erratum_740455;
     bool erratum_463764;

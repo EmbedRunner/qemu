@@ -10,11 +10,25 @@ typedef struct CycleEpoch {
      * an instruction interval and part of that cycle has already elapsed. */
     int64_t phase;
     uint8_t refill;
+    uint8_t lines;
+    uint16_t wait;
 } CycleEpoch;
 
 static CycleEpoch epoch;
 bool icount_clocked;
 uint8_t icount_refill_pending;
+bool icount_memory_timing;
+uint8_t icount_memory_lines;
+
+/* A transfer may straddle a timer deadline. Carry its unpaid cycles
+ * into the next slice without delaying delivery of the timer. */
+void icount_memory_wait(CPUState *cpu, unsigned cycles)
+{
+    unsigned pay = MIN(cycles, cpu->neg.icount_decr.u16.low);
+
+    cpu->neg.icount_decr.u16.low -= pay;
+    epoch.wait += cycles - pay;
+}
 
 /*
  * qemu_icount is a cycle count in this mode. Keep the existing idle warp
@@ -124,7 +138,12 @@ bool icount_clocked_prepare(CPUState *cpu)
     }
     cpu->icount_budget = MIN(limit, UINT16_MAX);
     cpu->neg.icount_decr.u16.low = cpu->icount_budget;
-    if (icount_refill_pending && cpu->icount_budget && active) {
+    if (epoch.wait && active) {
+        unsigned pay = MIN(epoch.wait, cpu->icount_budget);
+        cpu->neg.icount_decr.u16.low -= pay;
+        epoch.wait -= pay;
+    }
+    if (icount_refill_pending && cpu->neg.icount_decr.u16.low && active) {
         cpu->neg.icount_decr.u16.low--;
         icount_refill_pending = 0;
     }
@@ -141,16 +160,22 @@ void icount_clocked_reset(void)
         qatomic_set(&epoch.phase, 0);
     }
     icount_refill_pending = 0;
+    epoch.wait = 0;
 }
 
 static int clocked_pre_save(void *opaque)
 {
+    epoch.lines = icount_memory_lines;
     epoch.refill = icount_refill_pending;
     return 0;
 }
 
 static int clocked_post_load(void *opaque, int version_id)
 {
+    icount_memory_lines = version_id >= 2 ? epoch.lines : 0;
+    if (version_id < 2) {
+        epoch.wait = 0;
+    }
     icount_refill_pending = epoch.refill;
     return epoch.hz && epoch.hz <= NANOSECONDS_PER_SECOND &&
            epoch.phase > -NANOSECONDS_PER_SECOND &&
@@ -160,7 +185,7 @@ static int clocked_post_load(void *opaque, int version_id)
 
 static const VMStateDescription clocked_vmstate = {
     .name = "tcg/clocked-icount",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .pre_save = clocked_pre_save,
     .post_load = clocked_post_load,
@@ -169,6 +194,8 @@ static const VMStateDescription clocked_vmstate = {
         VMSTATE_INT64(origin, CycleEpoch),
         VMSTATE_INT64(phase, CycleEpoch),
         VMSTATE_UINT8(refill, CycleEpoch),
+        VMSTATE_UINT8_V(lines, CycleEpoch, 2),
+        VMSTATE_UINT16_V(wait, CycleEpoch, 2),
         VMSTATE_END_OF_LIST()
     },
 };

@@ -929,10 +929,20 @@ static TCGv_va gen_aa32_addr(DisasContext *s, TCGv_i32 a32, MemOp op)
  * Internal routines are used for NEON cases where the endianness
  * and/or alignment has already been taken into account and manipulated.
  */
+static void gen_v7m_bus(DisasContext *s, TCGv_i32 addr, bool fetch)
+{
+#ifndef CONFIG_USER_ONLY
+    if (icount_memory_timing && (tb_cflags(s->base.tb) & CF_USE_ICOUNT)) {
+        gen_helper_v7m_bus(tcg_env, addr, tcg_constant_i32(fetch));
+    }
+#endif
+}
+
 void gen_aa32_ld_internal_i32(DisasContext *s, TCGv_i32 val,
                               TCGv_i32 a32, int index, MemOp opc)
 {
     TCGv_va addr = gen_aa32_addr(s, a32, opc);
+    gen_v7m_bus(s, a32, false);
     tcg_gen_qemu_ld_i32(val, addr, index, opc);
 }
 
@@ -940,6 +950,7 @@ void gen_aa32_st_internal_i32(DisasContext *s, TCGv_i32 val,
                               TCGv_i32 a32, int index, MemOp opc)
 {
     TCGv_va addr = gen_aa32_addr(s, a32, opc);
+    gen_v7m_bus(s, a32, false);
     tcg_gen_qemu_st_i32(val, addr, index, opc);
 }
 
@@ -947,6 +958,7 @@ void gen_aa32_ld_internal_i64(DisasContext *s, TCGv_i64 val,
                               TCGv_i32 a32, int index, MemOp opc)
 {
     TCGv_va addr = gen_aa32_addr(s, a32, opc);
+    gen_v7m_bus(s, a32, false);
 
     tcg_gen_qemu_ld_i64(val, addr, index, opc);
 
@@ -960,6 +972,7 @@ void gen_aa32_st_internal_i64(DisasContext *s, TCGv_i64 val,
                               TCGv_i32 a32, int index, MemOp opc)
 {
     TCGv_va addr = gen_aa32_addr(s, a32, opc);
+    gen_v7m_bus(s, a32, false);
 
     /* Not needed for user-mode BE32, where we use MO_BE instead.  */
     if (!IS_USER_ONLY && s->sctlr_b && (opc & MO_SIZE) == MO_64) {
@@ -6569,6 +6582,13 @@ static void arm_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
 
     dc->page_start = dc->base.pc_first & TARGET_PAGE_MASK;
 
+#ifndef CONFIG_USER_ONLY
+    /* Limit prepayment to one instruction when a memory wait can consume
+     * the remainder of an execution grant. */
+    if (icount_memory_timing) {
+        dc->base.max_insns = 1;
+    }
+#endif
     /* The first instruction of a qualifying ISR gets a separate TB. */
     if (dc->ss_active || dc->v7m_erratum_463764_entry) {
         dc->base.max_insns = 1;
@@ -6815,6 +6835,7 @@ static void thumb_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
     TCGOp *insn_eci_rewind = NULL;
     uint32_t insn_eci_pc_save = -1;
 
+    gen_v7m_bus(dc, tcg_constant_i32(pc), true);
     if (dc->v7m_erratum_752419) {
         tcg_gen_st8_i32(tcg_constant_i32(0), tcg_env,
                         offsetof(CPUARMState, v7m.sp_load_boundary));
